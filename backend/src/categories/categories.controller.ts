@@ -15,31 +15,35 @@ export class CategoriesController {
 
   @Get()
   @RequirePermission('categories.read')
-  @ApiOperation({ summary: 'Liste categories du tenant courant' })
+  @ApiOperation({ summary: 'Liste des categories de produits du bar' })
   findAll(@CurrentUser() user: AuthUser) {
     return this.service.findAll(user);
   }
 
   @Get(':id')
   @RequirePermission('categories.read')
+  @ApiOperation({ summary: 'Detail categorie du tenant courant' })
   findOne(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.service.findOne(user, id);
   }
 
   @Post()
   @RequirePermission('categories.create')
+  @ApiOperation({ summary: 'Creer une categorie produit' })
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateCategoryDto) {
     return this.service.create(user, dto);
   }
 
   @Patch(':id')
   @RequirePermission('categories.update')
+  @ApiOperation({ summary: 'Modifier une categorie produit' })
   update(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: UpdateCategoryDto) {
     return this.service.update(user, id, dto);
   }
 
   @Delete(':id')
   @RequirePermission('categories.delete')
+  @ApiOperation({ summary: 'Desactiver une categorie produit' })
   remove(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.service.remove(user, id);
   }

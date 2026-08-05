@@ -1,54 +1,16 @@
--- Seed DEV - Auth + Articles
+﻿-- BAR ERP SAAS - seed DEV Sprint 5.1
 -- Identifiants locaux :
---   email: admin@demo.local
+--   email: admin@bar.local
 --   password: admin123
---
--- A executer apres database/schema.sql sur une base de developpement.
 
 BEGIN;
 
-CREATE TABLE IF NOT EXISTS tenant_settings (
-  tenant_setting_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  tenant_id UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-  setting_key VARCHAR(100) NOT NULL,
-  setting_value TEXT NOT NULL,
-  updated_by UUID REFERENCES users(user_id),
-  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(tenant_id, setting_key)
-);
-
-CREATE INDEX IF NOT EXISTS idx_tenant_settings_tenant_key ON tenant_settings(tenant_id, setting_key);
-
-INSERT INTO tenants (
-  tenant_code,
-  tenant_name,
-  tenant_type,
-  legal_name,
-  phone,
-  email,
-  country,
-  city,
-  subscription_status,
-  is_active
-)
-VALUES (
-  'DEMO',
-  'Pharmacie Demo',
-  'PHARMACY',
-  'Pharmacie Demo SARL',
-  '+243000000000',
-  'contact@demo.local',
-  'RDC',
-  'Kinshasa',
-  'ACTIVE',
-  TRUE
-)
+INSERT INTO tenants (tenant_code, tenant_name, tenant_type, legal_name, phone, email, country, city)
+VALUES ('BAR_DEMO', 'Bar Demo', 'PHARMACY', 'Bar Demo SARL', '+243000000000', 'contact@bar.local', 'RDC', 'Lubumbashi')
 ON CONFLICT (tenant_code) DO UPDATE
-SET
-  tenant_name = EXCLUDED.tenant_name,
-  subscription_status = EXCLUDED.subscription_status,
-  is_active = EXCLUDED.is_active,
-  updated_at = CURRENT_TIMESTAMP;
+SET tenant_name = EXCLUDED.tenant_name,
+    tenant_type = EXCLUDED.tenant_type,
+    legal_name = EXCLUDED.legal_name;
 
 INSERT INTO sites (
   tenant_id,
@@ -56,269 +18,161 @@ INSERT INTO sites (
   site_name,
   site_type,
   address,
-  phone,
-  is_active
+  phone
 )
 SELECT
   t.tenant_id,
-  'DEMO-SITE',
-  'Site Demo Kinshasa',
+  'BAR-DEMO-01',
+  'Bar Demo Principal',
   'PHARMACY',
-  'Kinshasa',
-  '+243000000001',
-  TRUE
+  'Lubumbashi',
+  '+243000000001'
 FROM tenants t
-WHERE t.tenant_code = 'DEMO'
+WHERE t.tenant_code = 'BAR_DEMO'
 ON CONFLICT (site_code) DO UPDATE
-SET
-  tenant_id = EXCLUDED.tenant_id,
-  site_name = EXCLUDED.site_name,
-  is_active = EXCLUDED.is_active
-WHERE sites.tenant_id = EXCLUDED.tenant_id
-   OR sites.tenant_id IS NULL;
+SET site_name = EXCLUDED.site_name,
+    tenant_id = EXCLUDED.tenant_id,
+    site_type = EXCLUDED.site_type;
 
-INSERT INTO permissions (
-  permission_code,
-  permission_name,
-  module_name,
-  description,
-  is_system_permission
-)
-VALUES
-  ('articles.read', 'Consulter articles', 'Articles', 'Voir la liste et le detail des articles', TRUE),
-  ('articles.create', 'Creer article', 'Articles', 'Creer un nouvel article', TRUE),
-  ('articles.update', 'Modifier article', 'Articles', 'Modifier un article', TRUE),
-  ('articles.delete', 'Desactiver article', 'Articles', 'Desactiver un article', TRUE),
-  ('attachments.read', 'Consulter pieces jointes', 'Attachments', 'Voir les pieces jointes', TRUE),
-  ('audit.read', 'Consulter audit', 'Audit', 'Voir les journaux audit', TRUE),
-  ('categories.read', 'Consulter categories', 'Categories', 'Voir les categories', TRUE),
-  ('categories.create', 'Creer categorie', 'Categories', 'Creer une categorie', TRUE),
-  ('categories.update', 'Modifier categorie', 'Categories', 'Modifier une categorie', TRUE),
-  ('categories.delete', 'Desactiver categorie', 'Categories', 'Desactiver une categorie', TRUE),
-  ('sub_categories.read', 'Consulter sous-categories', 'SubCategories', 'Voir les sous-categories', TRUE),
-  ('sub_categories.create', 'Creer sous-categorie', 'SubCategories', 'Creer une sous-categorie', TRUE),
-  ('sub_categories.update', 'Modifier sous-categorie', 'SubCategories', 'Modifier une sous-categorie', TRUE),
-  ('sub_categories.delete', 'Desactiver sous-categorie', 'SubCategories', 'Desactiver une sous-categorie', TRUE),
-  ('galenic_forms.read', 'Consulter formes', 'GalenicForms', 'Voir les formes galeniques', TRUE),
-  ('galenic_forms.create', 'Creer forme', 'GalenicForms', 'Creer une forme galenique', TRUE),
-  ('galenic_forms.update', 'Modifier forme', 'GalenicForms', 'Modifier une forme galenique', TRUE),
-  ('galenic_forms.delete', 'Supprimer forme', 'GalenicForms', 'Supprimer une forme galenique', TRUE),
-  ('administration_routes.read', 'Consulter voies', 'AdministrationRoutes', 'Voir les voies administration', TRUE),
-  ('administration_routes.create', 'Creer voie', 'AdministrationRoutes', 'Creer une voie administration', TRUE),
-  ('administration_routes.update', 'Modifier voie', 'AdministrationRoutes', 'Modifier une voie administration', TRUE),
-  ('administration_routes.delete', 'Supprimer voie', 'AdministrationRoutes', 'Supprimer une voie administration', TRUE),
-  ('product_types.read', 'Consulter types produits', 'ProductTypes', 'Voir les types produits', TRUE),
-  ('product_types.create', 'Creer type produit', 'ProductTypes', 'Creer un type produit', TRUE),
-  ('product_types.update', 'Modifier type produit', 'ProductTypes', 'Modifier un type produit', TRUE),
-  ('product_types.delete', 'Supprimer type produit', 'ProductTypes', 'Supprimer un type produit', TRUE),
-  ('suppliers.read', 'Consulter fournisseurs', 'Suppliers', 'Voir les fournisseurs', TRUE),
-  ('suppliers.create', 'Creer fournisseur', 'Suppliers', 'Creer un fournisseur', TRUE),
-  ('suppliers.update', 'Modifier fournisseur', 'Suppliers', 'Modifier un fournisseur', TRUE),
-  ('suppliers.delete', 'Desactiver fournisseur', 'Suppliers', 'Desactiver un fournisseur', TRUE),
-  ('customers.read', 'Consulter clients', 'Customers', 'Voir les clients', TRUE),
-  ('customers.create', 'Creer client', 'Customers', 'Creer un client', TRUE),
-  ('customers.update', 'Modifier client', 'Customers', 'Modifier un client', TRUE),
-  ('customers.delete', 'Desactiver client', 'Customers', 'Desactiver un client', TRUE),
-  ('disposals.read', 'Consulter sorties stock', 'Disposals', 'Voir les sorties stock', TRUE),
-  ('purchases.read', 'Consulter achats', 'Purchases', 'Voir les achats', TRUE),
-  ('purchases.create', 'Creer achat', 'Purchases', 'Creer un achat brouillon', TRUE),
-  ('purchases.update_draft', 'Modifier achat brouillon', 'Purchases', 'Modifier un achat en brouillon', TRUE),
-  ('purchases.validate', 'Valider achat', 'Purchases', 'Valider un achat et alimenter le stock', TRUE),
-  ('lots.read', 'Consulter lots', 'Lots', 'Voir les lots', TRUE),
-  ('lots.block', 'Bloquer lot', 'Lots', 'Bloquer ou debloquer un lot', TRUE),
-  ('stocks.read', 'Consulter stocks', 'Stocks', 'Voir les stocks', TRUE),
-  ('stock_movements.read', 'Consulter mouvements stock', 'StockMovements', 'Voir les mouvements de stock', TRUE),
-  ('sales.read', 'Consulter ventes', 'Sales', 'Voir les ventes', TRUE),
-  ('sales.create', 'Creer vente', 'Sales', 'Creer une vente brouillon', TRUE),
-  ('sales.update_draft', 'Modifier vente brouillon', 'Sales', 'Modifier une vente brouillon', TRUE),
-  ('sales.validate', 'Valider vente', 'Sales', 'Valider une vente CASH', TRUE),
-  ('sales.cancel_draft', 'Annuler vente brouillon', 'Sales', 'Annuler une vente brouillon', TRUE),
-  ('payments.read', 'Consulter paiements', 'Payments', 'Voir les paiements', TRUE),
-  ('payments.create', 'Creer paiement', 'Payments', 'Creer un paiement', TRUE),
-  ('cash_sessions.open', 'Ouvrir caisse', 'Cash', 'Ouvrir une session caisse', TRUE),
-  ('cash_sessions.close', 'Fermer caisse', 'Cash', 'Fermer une session caisse', TRUE),
-  ('cash_sessions.validate', 'Valider caisse', 'Cash', 'Valider une session caisse', TRUE),
-  ('cash_movements.create', 'Creer mouvement caisse', 'Cash', 'Creer un mouvement de caisse', TRUE),
-  ('cash_expenses.create', 'Creer depense caisse', 'Cash', 'Creer une depense de caisse', TRUE),
-  ('cash_registers.read', 'Consulter caisse', 'Cash', 'Voir les sessions et mouvements de caisse', TRUE),
-  ('organizations.read', 'Consulter organisations', 'Organizations', 'Voir les organisations partenaires', TRUE),
-  ('organizations.create', 'Creer organisation', 'Organizations', 'Creer une organisation partenaire', TRUE),
-  ('organizations.update', 'Modifier organisation', 'Organizations', 'Modifier une organisation partenaire', TRUE),
-  ('organizations.disable', 'Desactiver organisation', 'Organizations', 'Desactiver une organisation partenaire', TRUE),
-  ('insurance_plans.read', 'Consulter plans assurance', 'InsurancePlans', 'Voir les plans assurance', TRUE),
-  ('insurance_plans.create', 'Creer plan assurance', 'InsurancePlans', 'Creer un plan assurance', TRUE),
-  ('insurance_plans.update', 'Modifier plan assurance', 'InsurancePlans', 'Modifier un plan assurance', TRUE),
-  ('memberships.read', 'Consulter affiliations', 'Memberships', 'Voir les affiliations clients', TRUE),
-  ('memberships.create', 'Creer affiliation', 'Memberships', 'Creer une affiliation client', TRUE),
-  ('memberships.update', 'Modifier affiliation', 'Memberships', 'Modifier une affiliation client', TRUE),
-  ('notifications.read', 'Consulter notifications', 'Notifications', 'Voir les notifications', TRUE),
-  ('prescriptions.read', 'Consulter ordonnances', 'Prescriptions', 'Voir les ordonnances', TRUE),
-  ('receivables.read', 'Consulter creances', 'Receivables', 'Voir les creances', TRUE),
-  ('receivables.pay', 'Payer creance', 'Receivables', 'Enregistrer un paiement de creance', TRUE),
-  ('inventories.read', 'Consulter inventaires', 'Inventories', 'Voir les inventaires physiques', TRUE),
-  ('inventories.create', 'Creer inventaire', 'Inventories', 'Creer un inventaire physique', TRUE),
-  ('inventories.start', 'Demarrer inventaire', 'Inventories', 'Demarrer et saisir un inventaire physique', TRUE),
-  ('inventories.close', 'Cloturer inventaire', 'Inventories', 'Cloturer un inventaire physique', TRUE),
-  ('inventories.validate', 'Valider inventaire', 'Inventories', 'Valider les ecarts inventaire', TRUE),
-  ('stock_adjustments.read', 'Consulter ajustements stock', 'StockAdjustments', 'Voir les ajustements de stock', TRUE),
-  ('accounting.read', 'Consulter comptabilite', 'Accounting', 'Voir comptes, journaux et ecritures', TRUE),
-  ('accounting.post', 'Poster ecriture', 'Accounting', 'Poster une ecriture comptable', TRUE),
-  ('accounting.manage_accounts', 'Gerer plan comptable', 'Accounting', 'Creer comptes et journaux', TRUE),
-  ('accounting.trial_balance', 'Consulter balance', 'Accounting', 'Voir la balance comptable', TRUE),
-  ('accounting.general_ledger', 'Consulter grand livre', 'Accounting', 'Voir le grand livre comptable', TRUE),
-  ('reports.dashboard', 'Consulter dashboard BI', 'Reports', 'Voir les KPIs dashboard', TRUE),
-  ('reports.sales', 'Consulter rapports ventes', 'Reports', 'Voir les rapports de ventes et top produits', TRUE),
-  ('reports.stock', 'Consulter rapports stock', 'Reports', 'Voir les valeurs de stock', TRUE),
-  ('reports.cash', 'Consulter rapports caisse', 'Reports', 'Voir les encaissements caisse', TRUE),
-  ('reports.receivables', 'Consulter rapports creances', 'Reports', 'Voir les creances ouvertes', TRUE),
-  ('reports.expiry', 'Consulter rapports peremption', 'Reports', 'Voir les lots expires et proches peremption', TRUE),
-  ('reports.margins', 'Consulter rapports marges', 'Reports', 'Voir les marges brutes estimees', TRUE),
-  ('reports.top_products', 'Consulter top produits', 'Reports', 'Voir les produits les plus vendus', TRUE),
-  ('settings.exchange_rate.read', 'Consulter taux de change', 'Settings', 'Voir le taux USD/CDF du tenant', TRUE),
-  ('settings.exchange_rate.update', 'Modifier taux de change', 'Settings', 'Modifier le taux USD/CDF du tenant', TRUE),
-  ('users.read', 'Consulter utilisateurs', 'Users', 'Voir les utilisateurs du tenant', TRUE),
-  ('users.create', 'Creer utilisateur', 'Users', 'Creer un utilisateur du tenant', TRUE),
-  ('users.update', 'Modifier utilisateur', 'Users', 'Modifier un utilisateur du tenant', TRUE),
-  ('users.delete', 'Desactiver utilisateur', 'Users', 'Desactiver un utilisateur du tenant', TRUE),
-  ('roles.read', 'Consulter roles', 'Roles', 'Voir les roles du tenant', TRUE),
-  ('roles.create', 'Creer role', 'Roles', 'Creer un role du tenant', TRUE),
-  ('roles.update', 'Modifier role', 'Roles', 'Modifier un role du tenant', TRUE),
-  ('roles.delete', 'Desactiver role', 'Roles', 'Desactiver un role du tenant', TRUE),
-  ('roles.assign_permissions', 'Affecter permissions role', 'Roles', 'Remplacer les permissions affectees a un role', TRUE),
-  ('permissions.read', 'Consulter permissions', 'Permissions', 'Voir les permissions disponibles', TRUE),
-  ('permissions.create', 'Creer permission', 'Permissions', 'Creer une permission', TRUE),
-  ('permissions.update', 'Modifier permission', 'Permissions', 'Modifier une permission', TRUE),
-  ('permissions.delete', 'Supprimer permission', 'Permissions', 'Supprimer une permission non liee', TRUE),
-  ('sites.read', 'Consulter sites', 'Sites', 'Voir les sites du tenant', TRUE),
-  ('sites.create', 'Creer site', 'Sites', 'Creer un site du tenant', TRUE),
-  ('sites.update', 'Modifier site', 'Sites', 'Modifier un site du tenant', TRUE),
-  ('sites.delete', 'Desactiver site', 'Sites', 'Desactiver un site du tenant', TRUE),
-  ('tenants.read', 'Consulter tenants', 'Tenants', 'Voir les tenants', TRUE),
-  ('transfers.read', 'Consulter transferts', 'Transfers', 'Voir les transferts', TRUE),
-  ('transfers.create', 'Creer transfert', 'Transfers', 'Creer un transfert brouillon', TRUE),
-  ('transfers.update_draft', 'Modifier transfert brouillon', 'Transfers', 'Ajouter ou supprimer des lignes transfert', TRUE),
-  ('transfers.validate', 'Valider transfert', 'Transfers', 'Valider un transfert et creer les mouvements stock', TRUE)
-ON CONFLICT (permission_code) DO UPDATE
-SET
-  permission_name = EXCLUDED.permission_name,
-  module_name = EXCLUDED.module_name,
-  description = EXCLUDED.description,
-  is_system_permission = EXCLUDED.is_system_permission;
-
-INSERT INTO roles (
-  tenant_id,
-  role_name,
-  description,
-  is_active
-)
-SELECT
-  t.tenant_id,
-  'ADMIN',
-  'Administrateur demo',
-  TRUE
-FROM tenants t
-WHERE t.tenant_code = 'DEMO'
+INSERT INTO roles (tenant_id, role_name, description, is_active)
+SELECT tenant_id, 'ADMIN', 'Administrateur BAR ERP SAAS', TRUE
+FROM tenants
+WHERE tenant_code = 'BAR_DEMO'
 ON CONFLICT (tenant_id, role_name) DO UPDATE
-SET
-  description = EXCLUDED.description,
-  is_active = EXCLUDED.is_active;
+SET description = EXCLUDED.description,
+    is_active = TRUE;
+
+INSERT INTO permissions (permission_code, permission_name, module_name, is_system_permission) VALUES
+  ('audit.read', 'Voir le journal audit', 'audit', TRUE),
+  ('dashboard.read', 'Voir le dashboard', 'dashboard', TRUE),
+  ('expenses.read', 'Voir les depenses', 'expenses', TRUE),
+  ('permissions.read', 'Voir les permissions', 'permissions', TRUE),
+  ('permissions.create', 'Creer les permissions', 'permissions', TRUE),
+  ('permissions.update', 'Modifier les permissions', 'permissions', TRUE),
+  ('permissions.delete', 'Supprimer les permissions', 'permissions', TRUE),
+  ('pos.read', 'Acceder au POS', 'pos', TRUE),
+  ('pos.sale.create', 'Creer une vente POS', 'pos', TRUE),
+  ('pos.sale.update', 'Modifier une vente POS', 'pos', TRUE),
+  ('pos.sale.validate', 'Valider une vente POS', 'pos', TRUE),
+  ('pos.sale.cancel', 'Annuler une vente POS', 'pos', TRUE),
+  ('pos.ticket.read', 'Lire les tickets POS', 'pos', TRUE),
+  ('categories.read', 'Voir les categories', 'categories', TRUE),
+  ('categories.create', 'Creer les categories', 'categories', TRUE),
+  ('categories.update', 'Modifier les categories', 'categories', TRUE),
+  ('categories.delete', 'Desactiver les categories', 'categories', TRUE),
+  ('reports.read', 'Voir les rapports', 'reports', TRUE),
+  ('products.read', 'Voir les produits', 'products', TRUE),
+  ('products.create', 'Creer les produits', 'products', TRUE),
+  ('products.update', 'Modifier les produits', 'products', TRUE),
+  ('products.delete', 'Desactiver les produits', 'products', TRUE),
+  ('suppliers.read', 'Voir les fournisseurs', 'suppliers', TRUE),
+  ('suppliers.create', 'Creer les fournisseurs', 'suppliers', TRUE),
+  ('suppliers.update', 'Modifier les fournisseurs', 'suppliers', TRUE),
+  ('suppliers.delete', 'Desactiver les fournisseurs', 'suppliers', TRUE),
+  ('purchases.read', 'Voir les achats', 'purchases', TRUE),
+  ('purchases.create', 'Creer les achats', 'purchases', TRUE),
+  ('purchases.update', 'Modifier les achats', 'purchases', TRUE),
+  ('purchases.delete', 'Supprimer les lignes achat', 'purchases', TRUE),
+  ('purchases.validate', 'Valider les achats', 'purchases', TRUE),
+  ('purchases.cancel', 'Annuler les achats', 'purchases', TRUE),
+  ('stock.read', 'Voir le stock', 'stock', TRUE),
+  ('stock.movements.read', 'Voir les mouvements stock', 'stock', TRUE),
+  ('stock.manual_in', 'Faire une entree manuelle', 'stock', TRUE),
+  ('stock.manual_out', 'Faire une sortie manuelle', 'stock', TRUE),
+  ('stock.adjust', 'Ajuster le stock', 'stock', TRUE),
+  ('sales.read', 'Voir les ventes', 'sales', TRUE),
+  ('sales.summary.read', 'Voir le resume des ventes', 'sales', TRUE),
+  ('cash.read', 'Voir la caisse', 'cash', TRUE),
+  ('cash.open', 'Ouvrir la caisse', 'cash', TRUE),
+  ('cash.close', 'Fermer la caisse', 'cash', TRUE),
+  ('cash.movements.read', 'Voir les mouvements caisse', 'cash', TRUE),
+  ('cash.expense.create', 'Creer une depense caisse', 'cash', TRUE),
+  ('reports.sales.read', 'Voir le rapport ventes', 'reports', TRUE),
+  ('reports.cash.read', 'Voir le rapport caisse', 'reports', TRUE),
+  ('reports.stock.read', 'Voir le rapport stock', 'reports', TRUE),
+  ('reports.margins.read', 'Voir le rapport marges', 'reports', TRUE),
+  ('settings.read', 'Voir les parametres', 'settings', TRUE),
+  ('settings.update', 'Modifier les parametres', 'settings', TRUE),
+  ('tenants.read', 'Voir les tenants', 'tenants', TRUE),
+  ('sites.read', 'Voir les sites', 'sites', TRUE),
+  ('sites.create', 'Creer les sites', 'sites', TRUE),
+  ('sites.update', 'Modifier les sites', 'sites', TRUE),
+  ('sites.delete', 'Supprimer les sites', 'sites', TRUE),
+  ('users.read', 'Voir les utilisateurs', 'users', TRUE),
+  ('users.create', 'Creer les utilisateurs', 'users', TRUE),
+  ('users.update', 'Modifier les utilisateurs', 'users', TRUE),
+  ('users.delete', 'Supprimer les utilisateurs', 'users', TRUE),
+  ('roles.read', 'Voir les roles', 'roles', TRUE),
+  ('roles.create', 'Creer les roles', 'roles', TRUE),
+  ('roles.update', 'Modifier les roles', 'roles', TRUE),
+  ('roles.delete', 'Supprimer les roles', 'roles', TRUE),
+  ('roles.assign_permissions', 'Assigner les permissions du role', 'roles', TRUE),
+  ('audit.read', 'Voir les journaux audit', 'audit', TRUE)
+ON CONFLICT (permission_code) DO UPDATE
+SET permission_name = EXCLUDED.permission_name,
+    module_name = EXCLUDED.module_name,
+    is_system_permission = EXCLUDED.is_system_permission;
 
 INSERT INTO role_permissions (role_id, permission_id)
 SELECT r.role_id, p.permission_id
 FROM roles r
 JOIN tenants t ON t.tenant_id = r.tenant_id
 JOIN permissions p ON p.permission_code IN (
-  'articles.read',
-  'articles.create',
-  'articles.update',
-  'articles.delete',
-  'attachments.read',
   'audit.read',
+  'dashboard.read',
+  'expenses.read',
+  'permissions.read',
+  'permissions.create',
+  'permissions.update',
+  'permissions.delete',
+  'pos.read',
+  'pos.sale.create',
+  'pos.sale.update',
+  'pos.sale.validate',
+  'pos.sale.cancel',
+  'pos.ticket.read',
   'categories.read',
   'categories.create',
   'categories.update',
   'categories.delete',
-  'sub_categories.read',
-  'sub_categories.create',
-  'sub_categories.update',
-  'sub_categories.delete',
-  'galenic_forms.read',
-  'galenic_forms.create',
-  'galenic_forms.update',
-  'galenic_forms.delete',
-  'administration_routes.read',
-  'administration_routes.create',
-  'administration_routes.update',
-  'administration_routes.delete',
-  'product_types.read',
-  'product_types.create',
-  'product_types.update',
-  'product_types.delete',
+  'products.read',
+  'products.create',
+  'products.update',
+  'products.delete',
   'suppliers.read',
   'suppliers.create',
   'suppliers.update',
   'suppliers.delete',
-  'customers.read',
-  'customers.create',
-  'customers.update',
-  'customers.delete',
-  'disposals.read',
   'purchases.read',
   'purchases.create',
-  'purchases.update_draft',
+  'purchases.update',
+  'purchases.delete',
   'purchases.validate',
-  'lots.read',
-  'lots.block',
-  'stocks.read',
-  'stock_movements.read',
+  'purchases.cancel',
+  'stock.read',
+  'stock.movements.read',
+  'stock.manual_in',
+  'stock.manual_out',
+  'stock.adjust',
   'sales.read',
-  'sales.create',
-  'sales.update_draft',
-  'sales.validate',
-  'sales.cancel_draft',
-  'payments.read',
-  'payments.create',
-  'cash_sessions.open',
-  'cash_sessions.close',
-  'cash_sessions.validate',
-  'cash_movements.create',
-  'cash_expenses.create',
-  'cash_registers.read',
-  'organizations.read',
-  'organizations.create',
-  'organizations.update',
-  'organizations.disable',
-  'insurance_plans.read',
-  'insurance_plans.create',
-  'insurance_plans.update',
-  'memberships.read',
-  'memberships.create',
-  'memberships.update',
-  'notifications.read',
-  'prescriptions.read',
-  'receivables.read',
-  'receivables.pay',
-  'inventories.read',
-  'inventories.create',
-  'inventories.start',
-  'inventories.close',
-  'inventories.validate',
-  'stock_adjustments.read',
-  'accounting.read',
-  'accounting.post',
-  'accounting.manage_accounts',
-  'accounting.trial_balance',
-  'accounting.general_ledger',
-  'reports.dashboard',
-  'reports.sales',
-  'reports.stock',
-  'reports.cash',
-  'reports.receivables',
-  'reports.expiry',
-  'reports.margins',
-  'reports.top_products',
-  'settings.exchange_rate.read',
-  'settings.exchange_rate.update',
+  'sales.summary.read',
+  'cash.read',
+  'cash.open',
+  'cash.close',
+  'cash.movements.read',
+  'cash.expense.create',
+  'reports.read',
+  'reports.sales.read',
+  'reports.cash.read',
+  'reports.stock.read',
+  'reports.margins.read',
+  'settings.read',
+  'settings.update',
+  'tenants.read',
+  'sites.read',
+  'sites.create',
+  'sites.update',
+  'sites.delete',
   'users.read',
   'users.create',
   'users.update',
@@ -327,77 +181,23 @@ JOIN permissions p ON p.permission_code IN (
   'roles.create',
   'roles.update',
   'roles.delete',
-  'roles.assign_permissions',
-  'permissions.read',
-  'permissions.create',
-  'permissions.update',
-  'permissions.delete',
-  'sites.read',
-  'sites.create',
-  'sites.update',
-  'sites.delete',
-  'tenants.read',
-  'transfers.read',
-  'transfers.create',
-  'transfers.update_draft',
-  'transfers.validate'
+  'roles.assign_permissions'
 )
-WHERE t.tenant_code = 'DEMO'
+WHERE t.tenant_code = 'BAR_DEMO'
   AND r.role_name = 'ADMIN'
-ON CONFLICT (role_id, permission_id) DO NOTHING;
+ON CONFLICT DO NOTHING;
 
-INSERT INTO currencies(currency_code, currency_name, is_default)
-VALUES
-  ('USD', 'Dollar americain ($)', TRUE),
-  ('CDF', 'Franc congolais (FC)', FALSE)
-ON CONFLICT (currency_code) DO UPDATE
-SET currency_name = EXCLUDED.currency_name,
-    is_default = EXCLUDED.is_default;
-
-INSERT INTO tenant_settings (
-  tenant_id,
-  setting_key,
-  setting_value
-)
-SELECT
-  t.tenant_id,
-  'USD_CDF_RATE',
-  '2800'
-FROM tenants t
-WHERE t.tenant_code = 'DEMO'
-ON CONFLICT (tenant_id, setting_key) DO UPDATE
-SET setting_value = EXCLUDED.setting_value,
-    updated_at = CURRENT_TIMESTAMP;
-
-INSERT INTO payment_methods(method_code, method_name, is_active)
-VALUES ('CASH', 'Cash', TRUE)
-ON CONFLICT (method_code) DO UPDATE
-SET method_name = EXCLUDED.method_name,
-    is_active = EXCLUDED.is_active;
-
-INSERT INTO cash_registers (
-  tenant_id,
-  site_id,
-  register_code,
-  register_name,
-  currency_id,
-  is_active
-)
-SELECT
-  t.tenant_id,
-  s.site_id,
-  'MAIN',
-  'Caisse principale',
-  c.currency_id,
-  TRUE
-FROM tenants t
-JOIN sites s ON s.tenant_id = t.tenant_id AND s.site_code = 'DEMO-SITE'
-JOIN currencies c ON c.currency_code = 'USD'
-WHERE t.tenant_code = 'DEMO'
-ON CONFLICT (tenant_id, site_id, register_code) DO UPDATE
-SET register_name = EXCLUDED.register_name,
-    currency_id = EXCLUDED.currency_id,
-    is_active = EXCLUDED.is_active;
+UPDATE users
+SET tenant_id = COALESCE((SELECT tenant_id FROM tenants WHERE tenant_code = 'BAR_DEMO' LIMIT 1), tenant_id),
+    site_id = COALESCE((SELECT s.site_id FROM sites s WHERE s.site_code = 'BAR-DEMO-01' LIMIT 1), site_id),
+    role_id = COALESCE((SELECT r.role_id FROM roles r WHERE r.role_name = 'ADMIN' AND r.tenant_id = (SELECT tenant_id FROM tenants WHERE tenant_code = 'BAR_DEMO' LIMIT 1) LIMIT 1), role_id),
+    full_name = 'Admin Bar Demo',
+    username = 'admin',
+    email = 'admin@bar.local',
+    phone = '+243000000002',
+    is_active = TRUE,
+  password_hash = '$2a$10$9CCIOSe/1Tv3Hn2f5C6W4Ob.KAFlu6/2UNGboTki0PNxgMpC2D4wO'
+WHERE LOWER(email) = 'admin@bar.local';
 
 INSERT INTO users (
   tenant_id,
@@ -414,27 +214,18 @@ SELECT
   t.tenant_id,
   s.site_id,
   r.role_id,
-  'Admin Demo',
-  'admin.demo',
-  'admin@demo.local',
+  'Admin Bar Demo',
+  'admin',
+  'admin@bar.local',
   '+243000000002',
-  '$2a$10$jLWOKu8vOzTT4wdtbCuMc.Bd1bx1KLzC.6yndJEcoDjzu9NU.xkCW',
+  '$2a$10$9CCIOSe/1Tv3Hn2f5C6W4Ob.KAFlu6/2UNGboTki0PNxgMpC2D4wO',
   TRUE
 FROM tenants t
-JOIN sites s ON s.tenant_id = t.tenant_id AND s.site_code = 'DEMO-SITE'
+JOIN sites s ON s.tenant_id = t.tenant_id AND s.site_code = 'BAR-DEMO-01'
 JOIN roles r ON r.tenant_id = t.tenant_id AND r.role_name = 'ADMIN'
-WHERE t.tenant_code = 'DEMO'
-ON CONFLICT (username) DO UPDATE
-SET
-  tenant_id = EXCLUDED.tenant_id,
-  site_id = EXCLUDED.site_id,
-  role_id = EXCLUDED.role_id,
-  full_name = EXCLUDED.full_name,
-  email = EXCLUDED.email,
-  phone = EXCLUDED.phone,
-  password_hash = EXCLUDED.password_hash,
-  is_active = EXCLUDED.is_active
-WHERE users.tenant_id = EXCLUDED.tenant_id
-   OR users.tenant_id IS NULL;
+WHERE t.tenant_code = 'BAR_DEMO'
+  AND NOT EXISTS (
+    SELECT 1 FROM users u WHERE LOWER(u.email) = 'admin@bar.local'
+  );
 
 COMMIT;

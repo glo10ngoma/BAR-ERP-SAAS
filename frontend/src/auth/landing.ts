@@ -4,16 +4,14 @@ export function landingPathForUser(user: AuthUser | null | undefined) {
   const role = String(user?.role ?? '').toUpperCase();
   const permissions = user?.permissions ?? [];
 
-  if ((role === 'ADMIN' || role === 'MANAGER') && permissions.includes('reports.dashboard')) {
-    return '/reports/dashboard';
-  }
+  if ((role === 'ADMIN' || role === 'MANAGER') && permissions.includes('dashboard.read')) return '/dashboard';
 
-  if (['VENDEUR', 'CAISSIER', 'CASHIER', 'SELLER'].includes(role) && permissions.includes('sales.create')) {
+  if (['VENDEUR', 'CAISSIER', 'CASHIER', 'SELLER'].includes(role) && permissions.includes('pos.read')) {
     return '/pos';
   }
 
-  if (permissions.includes('reports.dashboard')) return '/reports/dashboard';
-  if (permissions.includes('sales.create')) return '/pos';
-  if (permissions.includes('articles.read')) return '/articles';
+  if (permissions.includes('dashboard.read')) return '/dashboard';
+  if (permissions.includes('pos.read')) return '/pos';
+  if (permissions.includes('products.read')) return '/products';
   return '/dashboard';
 }

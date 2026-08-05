@@ -1,18 +1,17 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 export class CreateCategoryDto {
-  @ApiProperty({ example: 'ANTALG' })
+  @ApiProperty({ example: 'Bieres' })
   @IsString()
-  categoryCode: string;
+  @MinLength(2)
+  @MaxLength(120)
+  name: string;
 
-  @ApiProperty({ example: 'Antalgiques' })
-  @IsString()
-  categoryName: string;
-
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ example: 'Bieres locales et importees' })
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   description?: string;
 
   @ApiPropertyOptional({ default: true })

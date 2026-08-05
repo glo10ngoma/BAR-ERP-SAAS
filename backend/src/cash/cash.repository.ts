@@ -1,371 +1,412 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
+import { Injectable } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
-import { AccountingRepository } from '../accounting/accounting.repository';
 import { DatabaseService } from '../database/database.service';
 import { CloseCashSessionDto } from './dto/close-cash-session.dto';
 import { CreateCashExpenseDto } from './dto/create-cash-expense.dto';
 import { OpenCashSessionDto } from './dto/open-cash-session.dto';
 
-type Queryable = {
-  query: <T = any>(sql: string, params?: unknown[]) => Promise<{ rows: T[] }>;
-};
-
-type CashSessionRow = {
-  cash_session_id: string;
-  tenant_id: string;
-  site_id: string;
-  site_name: string | null;
-  user_id: string;
-  user_name: string | null;
-  cash_register_id: string | null;
-  register_name: string | null;
-  opened_at: Date;
-  closed_at: Date | null;
-  opening_balance: string;
-  closing_balance: string | null;
-  expected_closing_balance: string;
-  difference_amount: string;
-  status: string;
-  notes: string | null;
-};
-
-type CashMovementRow = {
-  cash_movement_id: string;
-  tenant_id: string;
-  cash_session_id: string;
-  movement_date: Date;
-  movement_type: string;
-  amount: string;
-  currency_id: string;
-  currency_code: string | null;
-  currency_symbol: string | null;
-  reference_type: string | null;
-  reference_id: string | null;
-  description: string | null;
-  created_by: string | null;
-};
-
 @Injectable()
 export class CashRepository {
-  constructor(
-    private readonly db: DatabaseService,
-    private readonly accounting: AccountingRepository,
-  ) {}
+  private readonly schemaCache = new Map<string, boolean>();
 
-  async findSessions(user: AuthUser) {
-    const result = await this.db.query<CashSessionRow>(
+  constructor(private readonly db: DatabaseService) {}
+
+  async currentSession(user: AuthUser) {
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    const openedByExpr = await this.getOpenedByExpression('cs');
+    const result = await this.db.query(
       `
-      SELECT cs.cash_session_id, cs.tenant_id, cs.site_id, s.site_name, cs.user_id,
-             u.full_name AS user_name, cs.cash_register_id, cr.register_name,
-             cs.opened_at, cs.closed_at, cs.opening_balance, cs.closing_balance,
-             cs.expected_closing_balance, cs.difference_amount, cs.status, cs.notes
+      SELECT cs.*, u.full_name AS opened_by_name
       FROM cash_sessions cs
-      JOIN sites s ON s.site_id = cs.site_id AND s.tenant_id = cs.tenant_id
-      LEFT JOIN users u ON u.user_id = cs.user_id AND u.tenant_id = cs.tenant_id
-      LEFT JOIN cash_registers cr ON cr.cash_register_id = cs.cash_register_id AND cr.tenant_id = cs.tenant_id
-      WHERE cs.tenant_id = $1
-        AND ($2::uuid IS NULL OR cs.site_id = $2::uuid)
+      LEFT JOIN users u ON u.user_id=${openedByExpr} AND u.tenant_id=cs.tenant_id
+      WHERE cs.tenant_id=$1 AND cs.site_id=$2 AND ${openedByExpr}=$3 AND cs.status='OPEN'
       ORDER BY cs.opened_at DESC
+      LIMIT 1
+      `,
+      [user.tenantId, user.siteId, user.userId],
+    );
+    return result.rows[0] ? this.toSession(result.rows[0]) : null;
+  }
+
+  async open(user: AuthUser, dto: OpenCashSessionDto) {
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    const traceId = `CASH-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const logFile = path.join(process.cwd(), 'logs', 'cash-open-error.log');
+    const hasOpenedBy = await this.hasColumn('cash_sessions', 'opened_by');
+    const hasUserId = await this.hasColumn('cash_sessions', 'user_id');
+    const sessionColumns: string[] = ['tenant_id', 'site_id'];
+    const sessionValues: unknown[] = [user.tenantId, user.siteId];
+    if (hasUserId) {
+      sessionColumns.push('user_id');
+      sessionValues.push(user.userId);
+    }
+    if (hasOpenedBy) {
+      sessionColumns.push('opened_by');
+      sessionValues.push(user.userId);
+    }
+    sessionColumns.push('opening_amount', 'notes');
+    sessionValues.push(dto.openingAmount ?? 0, dto.notes?.trim() || null);
+
+    try {
+      this.logTrace(traceId, '1. recherche session OPEN existante', `
+        SELECT cs.*
+        FROM cash_sessions cs
+        WHERE cs.tenant_id=$1 AND cs.site_id=$2 AND ${await this.getOpenedByExpression('cs')}=$3 AND cs.status='OPEN'
+        ORDER BY cs.opened_at DESC
+        LIMIT 1
+      `, [user.tenantId, user.siteId, user.userId]);
+
+      const existing = await this.safeQuery(
+        traceId,
+        '1. recherche session OPEN existante',
+        `
+        SELECT cs.*
+        FROM cash_sessions cs
+        WHERE cs.tenant_id=$1 AND cs.site_id=$2 AND ${await this.getOpenedByExpression('cs')}=$3 AND cs.status='OPEN'
+        ORDER BY cs.opened_at DESC
+        LIMIT 1
+        `,
+        [user.tenantId, user.siteId, user.userId],
+      );
+      if (existing.rows[0]) throw new Error('CASH_SESSION_ALREADY_OPEN');
+
+      const result = await this.safeQuery(
+        traceId,
+        '3. insertion cash_sessions',
+        `
+        INSERT INTO cash_sessions (${sessionColumns.join(', ')})
+        VALUES (${sessionColumns.map((_, index) => `$${index + 1}`).join(', ')})
+        RETURNING cash_session_id
+        `,
+        sessionValues,
+      );
+
+      if (!result.rows[0]?.cash_session_id) {
+        throw new Error('CASH_SESSION_CREATE_FAILED');
+      }
+
+      return this.findSession(user, result.rows[0].cash_session_id);
+    } catch (error) {
+      this.writeCashOpenErrorLog(logFile, traceId, user, error, [
+        { step: '1. recherche session OPEN existante', query: `
+        SELECT cs.*
+        FROM cash_sessions cs
+        WHERE cs.tenant_id=$1 AND cs.site_id=$2 AND ${await this.getOpenedByExpression('cs')}=$3 AND cs.status='OPEN'
+        ORDER BY cs.opened_at DESC
+        LIMIT 1
+        `, params: [user.tenantId, user.siteId, user.userId] },
+        { step: '3. insertion cash_sessions', query: `
+        INSERT INTO cash_sessions (${sessionColumns.join(', ')})
+        VALUES (${sessionColumns.map((_, index) => `$${index + 1}`).join(', ')})
+        RETURNING cash_session_id
+        `, params: sessionValues },
+      ]);
+      throw error;
+    }
+  }
+
+  async close(user: AuthUser, dto: CloseCashSessionDto) {
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    let sessionId = '';
+    await this.db.transaction(async (client) => {
+      this.logTrace('CLOSE', '1. lecture session OPEN', `
+        SELECT *
+        FROM cash_sessions
+        WHERE tenant_id=$1 AND site_id=$2 AND ${await this.getOpenedByExpression('cash_sessions')}=$3 AND status='OPEN'
+        ORDER BY opened_at DESC
+        LIMIT 1
+        FOR UPDATE
+      `, [user.tenantId, user.siteId, user.userId]);
+      const sessionResult = await this.safeQuery(
+        'CLOSE',
+        '1. lecture session OPEN',
+        `
+        SELECT *
+        FROM cash_sessions
+        WHERE tenant_id=$1 AND site_id=$2 AND ${await this.getOpenedByExpression('cash_sessions')}=$3 AND status='OPEN'
+        ORDER BY opened_at DESC
+        LIMIT 1
+        FOR UPDATE
+        `,
+        [user.tenantId, user.siteId, user.userId],
+      );
+      const session = sessionResult.rows[0];
+      if (!session) throw new Error('CASH_SESSION_NOT_OPEN');
+      sessionId = session.cash_session_id;
+
+      this.logTrace('CLOSE', '2. calcul totaux caisse', `
+        SELECT
+          COALESCE(SUM(CASE WHEN movement_type='SALE_PAYMENT' THEN amount ELSE 0 END), 0) AS sales_total,
+          COALESCE(SUM(CASE WHEN movement_type='EXPENSE_OUT' THEN amount ELSE 0 END), 0) AS expenses_total
+        FROM cash_movements
+        WHERE tenant_id=$1 AND site_id=$2 AND cash_session_id=$3
+      `, [user.tenantId, user.siteId, sessionId]);
+      const totals = await this.safeQuery(
+        'CLOSE',
+        '2. calcul totaux caisse',
+        `
+        SELECT
+          COALESCE(SUM(CASE WHEN movement_type='SALE_PAYMENT' THEN amount ELSE 0 END), 0) AS sales_total,
+          COALESCE(SUM(CASE WHEN movement_type='EXPENSE_OUT' THEN amount ELSE 0 END), 0) AS expenses_total
+        FROM cash_movements
+        WHERE tenant_id=$1 AND site_id=$2 AND cash_session_id=$3
+        `,
+        [user.tenantId, user.siteId, sessionId],
+      );
+      const salesTotal = Number(totals.rows[0]?.sales_total ?? 0);
+      const expensesTotal = Number(totals.rows[0]?.expenses_total ?? 0);
+      const expected = Number(session.opening_amount ?? 0) + salesTotal - expensesTotal;
+      const difference = dto.countedAmount - expected;
+
+      this.logTrace('CLOSE', '3. fermeture cash_sessions', `
+        UPDATE cash_sessions
+        SET status='CLOSED', closed_by=$4, closing_amount=$5, expected_amount=$6,
+            difference_amount=$7, closed_at=CURRENT_TIMESTAMP, notes=COALESCE($8, notes)
+        WHERE tenant_id=$1 AND site_id=$2 AND cash_session_id=$3 AND status='OPEN'
+      `, [user.tenantId, user.siteId, sessionId, user.userId, dto.countedAmount, expected, difference, dto.notes?.trim() || null]);
+      await this.safeQuery(
+        'CLOSE',
+        '3. fermeture cash_sessions',
+        `
+        UPDATE cash_sessions
+        SET status='CLOSED', closed_by=$4, closing_amount=$5, expected_amount=$6,
+            difference_amount=$7, closed_at=CURRENT_TIMESTAMP, notes=COALESCE($8, notes)
+        WHERE tenant_id=$1 AND site_id=$2 AND cash_session_id=$3 AND status='OPEN'
+        `,
+        [user.tenantId, user.siteId, sessionId, user.userId, dto.countedAmount, expected, difference, dto.notes?.trim() || null],
+      );
+    });
+    return this.findSession(user, sessionId);
+  }
+
+  async sessions(user: AuthUser) {
+    const result = await this.db.query(
+      `
+      SELECT cs.*, opener.full_name AS opened_by_name, closer.full_name AS closed_by_name
+      FROM cash_sessions cs
+      LEFT JOIN users opener ON opener.user_id=cs.opened_by AND opener.tenant_id=cs.tenant_id
+      LEFT JOIN users closer ON closer.user_id=cs.closed_by AND closer.tenant_id=cs.tenant_id
+      WHERE cs.tenant_id=$1 AND ($2::uuid IS NULL OR cs.site_id=$2::uuid)
+      ORDER BY cs.opened_at DESC
+      LIMIT 200
       `,
       [user.tenantId, user.siteId ?? null],
     );
-    return result.rows.map(this.toSession);
+    return result.rows.map((row) => this.toSession(row));
   }
 
-  async currentSession(user: AuthUser, siteId?: string) {
-    if (siteId) await this.assertSiteAllowed(user, siteId);
-    const result = await this.db.query<CashSessionRow>(
+  async movements(user: AuthUser) {
+    const result = await this.db.query(
       `
-      SELECT cs.cash_session_id, cs.tenant_id, cs.site_id, s.site_name, cs.user_id,
-             u.full_name AS user_name, cs.cash_register_id, cr.register_name,
-             cs.opened_at, cs.closed_at, cs.opening_balance, cs.closing_balance,
-             cs.expected_closing_balance, cs.difference_amount, cs.status, cs.notes
-      FROM cash_sessions cs
-      JOIN sites s ON s.site_id = cs.site_id AND s.tenant_id = cs.tenant_id
-      LEFT JOIN users u ON u.user_id = cs.user_id AND u.tenant_id = cs.tenant_id
-      LEFT JOIN cash_registers cr ON cr.cash_register_id = cs.cash_register_id AND cr.tenant_id = cs.tenant_id
-      WHERE cs.tenant_id = $1
-        AND cs.user_id = $2
-        AND cs.status = 'OPEN'
-        AND ($3::uuid IS NULL OR cs.site_id = $3::uuid)
-        AND ($4::uuid IS NULL OR cs.site_id = $4::uuid)
-      ORDER BY cs.opened_at DESC
-      LIMIT 1
-      `,
-      [user.tenantId, user.userId, siteId ?? null, user.siteId ?? null],
-    );
-    return result.rows[0] ? this.toSession(result.rows[0]) : null;
-  }
-
-  async openSession(user: AuthUser, dto: OpenCashSessionDto) {
-    await this.assertSiteAllowed(user, dto.siteId);
-    if (dto.cashRegisterId) await this.assertCashRegister(user, dto.siteId, dto.cashRegisterId);
-
-    return this.db.transaction(async (client) => {
-      const existing = await client.query<{ total: string }>(
-        `
-        SELECT COUNT(*)::int AS total
-        FROM cash_sessions
-        WHERE tenant_id = $1 AND site_id = $2 AND user_id = $3 AND status = 'OPEN'
-        `,
-        [user.tenantId, dto.siteId, user.userId],
-      );
-      if (Number(existing.rows[0]?.total ?? 0) > 0) throw new ConflictException('CASH_SESSION_ALREADY_OPEN');
-
-      const created = await client.query<{ cash_session_id: string }>(
-        `
-        INSERT INTO cash_sessions (tenant_id, site_id, user_id, cash_register_id, opening_balance, status, notes)
-        VALUES ($1, $2, $3, $4, $5, 'OPEN', $6)
-        RETURNING cash_session_id
-        `,
-        [user.tenantId, dto.siteId, user.userId, dto.cashRegisterId ?? null, dto.openingBalance, dto.notes ?? null],
-      );
-
-      await client.query(
-        `
-        INSERT INTO audit_logs (tenant_id, user_id, table_name, record_id, action_type, new_value)
-        VALUES ($1, $2, 'cash_sessions', $3, 'INSERT', $4::jsonb)
-        `,
-        [user.tenantId, user.userId, created.rows[0].cash_session_id, JSON.stringify({ status: 'OPEN', openingBalance: dto.openingBalance })],
-      );
-
-      return created.rows[0].cash_session_id;
-    }).then((id) => this.findSessionById(user, id));
-  }
-
-  async closeSession(user: AuthUser, id: string, dto: CloseCashSessionDto) {
-    await this.db.transaction(async (client) => {
-      const locked = await client.query<CashSessionRow>(
-        `
-        SELECT cs.cash_session_id, cs.tenant_id, cs.site_id, NULL::text AS site_name, cs.user_id,
-               NULL::text AS user_name, cs.cash_register_id, NULL::text AS register_name,
-               cs.opened_at, cs.closed_at, cs.opening_balance, cs.closing_balance,
-               cs.expected_closing_balance, cs.difference_amount, cs.status, cs.notes
-        FROM cash_sessions cs
-        WHERE cs.tenant_id = $1 AND cs.cash_session_id = $2
-          AND ($3::uuid IS NULL OR cs.site_id = $3::uuid)
-        FOR UPDATE
-        `,
-        [user.tenantId, id, user.siteId ?? null],
-      );
-      const session = locked.rows[0];
-      if (!session) throw new NotFoundException('CASH_SESSION_NOT_FOUND');
-      if (session.status !== 'OPEN') throw new BadRequestException('CASH_SESSION_NOT_OPEN');
-
-      const totals = await client.query<{ total_cash_in: string; total_cash_out: string }>(
-        `
-        SELECT
-          COALESCE(SUM(CASE WHEN movement_type IN ('SALE_PAYMENT','RECEIVABLE_PAYMENT','CASH_IN','ADVANCE','ADJUSTMENT') THEN amount ELSE 0 END),0)::numeric AS total_cash_in,
-          COALESCE(SUM(CASE WHEN movement_type IN ('EXPENSE','CASH_OUT','BANK_DEPOSIT') THEN amount ELSE 0 END),0)::numeric AS total_cash_out
-        FROM cash_movements
-        WHERE tenant_id = $1 AND cash_session_id = $2
-        `,
-        [user.tenantId, id],
-      );
-
-      const opening = Number(session.opening_balance);
-      const totalIn = Number(totals.rows[0]?.total_cash_in ?? 0);
-      const totalOut = Number(totals.rows[0]?.total_cash_out ?? 0);
-      const expected = opening + totalIn - totalOut;
-      const difference = dto.countedClosingBalance - expected;
-
-      await client.query(
-        `
-        UPDATE cash_sessions
-        SET status = 'CLOSED',
-            closed_at = CURRENT_TIMESTAMP,
-            closing_balance = $3,
-            expected_closing_balance = $4,
-            difference_amount = $5,
-            validated_by = $6,
-            validated_at = CURRENT_TIMESTAMP,
-            notes = COALESCE($7, notes)
-        WHERE tenant_id = $1 AND cash_session_id = $2
-        `,
-        [user.tenantId, id, dto.countedClosingBalance, expected, difference, user.userId, dto.notes ?? null],
-      );
-
-      await client.query(
-        `
-        INSERT INTO audit_logs (tenant_id, user_id, table_name, record_id, action_type, new_value)
-        VALUES ($1, $2, 'cash_sessions', $3, 'VALIDATE', $4::jsonb)
-        `,
-        [user.tenantId, user.userId, id, JSON.stringify({ status: 'CLOSED', expectedClosingBalance: expected, countedClosingBalance: dto.countedClosingBalance, differenceAmount: difference })],
-      );
-    });
-
-    return this.findSessionById(user, id);
-  }
-
-  async findMovements(user: AuthUser, sessionId?: string) {
-    const result = await this.db.query<CashMovementRow>(
-      `
-      SELECT cm.cash_movement_id, cm.tenant_id, cm.cash_session_id, cm.movement_date,
-             cm.movement_type, cm.amount, cm.currency_id, c.currency_code,
-             CASE WHEN c.currency_code='CDF' THEN 'FC' WHEN c.currency_code='USD' THEN '$' ELSE c.currency_code END AS currency_symbol,
-             cm.reference_type, cm.reference_id, cm.description, cm.created_by
+      SELECT cm.*, s.sale_number, u.full_name AS created_by_name
       FROM cash_movements cm
-      JOIN cash_sessions cs ON cs.cash_session_id = cm.cash_session_id AND cs.tenant_id = cm.tenant_id
-      LEFT JOIN currencies c ON c.currency_id = cm.currency_id
-      WHERE cm.tenant_id = $1
-        AND ($2::uuid IS NULL OR cs.site_id = $2::uuid)
-        AND ($3::uuid IS NULL OR cm.cash_session_id = $3::uuid)
-      ORDER BY cm.movement_date DESC
+      LEFT JOIN sales s ON s.sale_id=cm.sale_id AND s.tenant_id=cm.tenant_id
+      LEFT JOIN users u ON u.user_id=cm.created_by AND u.tenant_id=cm.tenant_id
+      WHERE cm.tenant_id=$1 AND ($2::uuid IS NULL OR cm.site_id=$2::uuid)
+      ORDER BY cm.created_at DESC
+      LIMIT 300
       `,
-      [user.tenantId, user.siteId ?? null, sessionId ?? null],
+      [user.tenantId, user.siteId ?? null],
     );
-    return result.rows.map(this.toMovement);
+    return result.rows.map((row) => this.toMovement(row));
   }
 
-  async createExpense(user: AuthUser, dto: CreateCashExpenseDto) {
-    await this.db.transaction(async (client) => {
-      const session = await client.query<{ cash_session_id: string; site_id: string; cash_register_id: string | null; currency_id: string | null }>(
-        `
-        SELECT cs.cash_session_id, cs.site_id, cs.cash_register_id, cr.currency_id
-        FROM cash_sessions cs
-        LEFT JOIN cash_registers cr ON cr.cash_register_id = cs.cash_register_id AND cr.tenant_id = cs.tenant_id
-        WHERE cs.tenant_id = $1 AND cs.cash_session_id = $2 AND cs.status = 'OPEN'
-          AND ($3::uuid IS NULL OR cs.site_id = $3::uuid)
-        FOR UPDATE OF cs
-        `,
-        [user.tenantId, dto.cashSessionId, user.siteId ?? null],
-      );
-      const current = session.rows[0];
-      if (!current) throw new BadRequestException('CASH_SESSION_NOT_OPEN');
-      const currencyId = dto.currencyId ?? current.currency_id ?? (await this.defaultCurrencyId(client));
-      const expenseNumber = `EXP-${Date.now()}`;
+  async expense(user: AuthUser, dto: CreateCashExpenseDto) {
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    const session = await this.currentSession(user);
+    if (!session) throw new Error('CASH_SESSION_NOT_OPEN');
 
-      const expense = await client.query<{ cash_expense_id: string }>(
-        `
-        INSERT INTO cash_expenses (
-          tenant_id, cash_session_id, expense_number, expense_category, description,
-          amount, currency_id, status, created_by, validated_by, validated_at
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,'VALIDATED',$8,$8,CURRENT_TIMESTAMP)
-        RETURNING cash_expense_id
-        `,
-        [user.tenantId, dto.cashSessionId, expenseNumber, dto.expenseCategory, dto.description, dto.amount, currencyId, user.userId],
-      );
+    const traceId = `CASH-EXP-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    this.logTrace(traceId, '1. insertion cash_movements expense', `
+      INSERT INTO cash_movements (tenant_id, site_id, cash_session_id, movement_type, amount, reason, category, created_by)
+      VALUES ($1,$2,$3,'EXPENSE_OUT',$4,$5,$6,$7)
+      RETURNING *
+    `, [user.tenantId, user.siteId, session.cashSessionId, dto.amount, dto.reason?.trim(), dto.category?.trim() || null, user.userId]);
 
-      await client.query(
-        `
-        INSERT INTO cash_movements (
-          tenant_id, cash_session_id, movement_type, amount, currency_id,
-          reference_type, reference_id, description, created_by
-        )
-        VALUES ($1,$2,'EXPENSE',$3,$4,'CASH_EXPENSE',$5,$6,$7)
-        `,
-        [user.tenantId, dto.cashSessionId, dto.amount, currencyId, expense.rows[0].cash_expense_id, dto.description, user.userId],
-      );
-
-      await client.query(
-        `
-        INSERT INTO audit_logs (tenant_id, user_id, table_name, record_id, action_type, new_value)
-        VALUES ($1, $2, 'cash_expenses', $3, 'INSERT', $4::jsonb)
-        `,
-        [user.tenantId, user.userId, expense.rows[0].cash_expense_id, JSON.stringify({ expenseNumber, amount: dto.amount, status: 'VALIDATED' })],
-      );
-
-      await this.accounting.createAutomaticEntry(client, user, {
-        journalCode: 'CAI',
-        referenceType: 'CASH_EXPENSE',
-        referenceId: expense.rows[0].cash_expense_id,
-        description: `Depense caisse ${expenseNumber}`,
-        lines: [
-          { accountCode: '60', debit: dto.amount, description: dto.description },
-          { accountCode: '57', credit: dto.amount, description: dto.description },
-        ],
-      });
-    });
-
-    const movements = await this.findMovements(user, dto.cashSessionId);
-    return movements[0];
-  }
-
-  private async findSessionById(user: AuthUser, id: string) {
-    const result = await this.db.query<CashSessionRow>(
+    const result = await this.safeQuery(
+      traceId,
+      '1. insertion cash_movements expense',
       `
-      SELECT cs.cash_session_id, cs.tenant_id, cs.site_id, s.site_name, cs.user_id,
-             u.full_name AS user_name, cs.cash_register_id, cr.register_name,
-             cs.opened_at, cs.closed_at, cs.opening_balance, cs.closing_balance,
-             cs.expected_closing_balance, cs.difference_amount, cs.status, cs.notes
+      INSERT INTO cash_movements (tenant_id, site_id, cash_session_id, movement_type, amount, reason, category, created_by)
+      VALUES ($1,$2,$3,'EXPENSE_OUT',$4,$5,$6,$7)
+      RETURNING *
+      `,
+      [user.tenantId, user.siteId, session.cashSessionId, dto.amount, dto.reason.trim(), dto.category?.trim() || null, user.userId],
+    );
+    return this.toMovement(result.rows[0]);
+  }
+
+  private async findSession(user: AuthUser, sessionId: string) {
+    const openedByExpr = await this.getOpenedByExpression('cs');
+    const result = await this.db.query(
+      `
+      SELECT cs.*, opener.full_name AS opened_by_name, closer.full_name AS closed_by_name
       FROM cash_sessions cs
-      JOIN sites s ON s.site_id = cs.site_id AND s.tenant_id = cs.tenant_id
-      LEFT JOIN users u ON u.user_id = cs.user_id AND u.tenant_id = cs.tenant_id
-      LEFT JOIN cash_registers cr ON cr.cash_register_id = cs.cash_register_id AND cr.tenant_id = cs.tenant_id
-      WHERE cs.tenant_id = $1 AND cs.cash_session_id = $2
-        AND ($3::uuid IS NULL OR cs.site_id = $3::uuid)
+      LEFT JOIN users opener ON opener.user_id=${openedByExpr} AND opener.tenant_id=cs.tenant_id
+      LEFT JOIN users closer ON closer.user_id=cs.closed_by AND closer.tenant_id=cs.tenant_id
+      WHERE cs.tenant_id=$1 AND cs.cash_session_id=$2 AND ($3::uuid IS NULL OR cs.site_id=$3::uuid)
       LIMIT 1
       `,
-      [user.tenantId, id, user.siteId ?? null],
+      [user.tenantId, sessionId, user.siteId ?? null],
     );
     return result.rows[0] ? this.toSession(result.rows[0]) : null;
   }
 
-  private async assertSiteAllowed(user: AuthUser, siteId: string) {
-    if (user.siteId && user.siteId !== siteId) throw new BadRequestException('SITE_NOT_ALLOWED');
-    const result = await this.db.query<{ total: string }>(
-      `SELECT COUNT(*)::int AS total FROM sites WHERE tenant_id = $1 AND site_id = $2 AND is_active = true`,
-      [user.tenantId, siteId],
-    );
-    if (Number(result.rows[0]?.total ?? 0) !== 1) throw new BadRequestException('SITE_NOT_IN_TENANT');
-  }
-
-  private async assertCashRegister(user: AuthUser, siteId: string, cashRegisterId: string) {
-    const result = await this.db.query<{ total: string }>(
-      `
-      SELECT COUNT(*)::int AS total
-      FROM cash_registers
-      WHERE tenant_id = $1 AND site_id = $2 AND cash_register_id = $3 AND is_active = true
-      `,
-      [user.tenantId, siteId, cashRegisterId],
-    );
-    if (Number(result.rows[0]?.total ?? 0) !== 1) throw new BadRequestException('CASH_REGISTER_NOT_IN_TENANT');
-  }
-
-  private async defaultCurrencyId(client: Queryable) {
-    const result = await client.query<{ currency_id: string }>(
-      `SELECT currency_id FROM currencies WHERE currency_code = 'USD' OR is_default = true ORDER BY is_default DESC LIMIT 1`,
-    );
-    if (!result.rows[0]) throw new BadRequestException('CURRENCY_NOT_FOUND');
-    return result.rows[0].currency_id;
-  }
-
-  private toSession(row: CashSessionRow) {
+  private toSession(row: any) {
     return {
       cashSessionId: row.cash_session_id,
       tenantId: row.tenant_id,
       siteId: row.site_id,
-      siteName: row.site_name,
-      userId: row.user_id,
-      userName: row.user_name,
-      cashRegisterId: row.cash_register_id,
-      registerName: row.register_name,
-      openedAt: row.opened_at,
-      closedAt: row.closed_at,
-      openingBalance: Number(row.opening_balance),
-      closingBalance: row.closing_balance === null ? null : Number(row.closing_balance),
-      expectedClosingBalance: Number(row.expected_closing_balance),
-      differenceAmount: Number(row.difference_amount),
+      openedBy: row.opened_by ?? row.user_id,
+      openedByName: row.opened_by_name,
+      closedBy: row.closed_by,
+      closedByName: row.closed_by_name,
+      openingAmount: Number(row.opening_amount ?? 0),
+      closingAmount: row.closing_amount === null ? null : Number(row.closing_amount),
+      expectedAmount: row.expected_amount === null ? null : Number(row.expected_amount),
+      differenceAmount: row.difference_amount === null ? null : Number(row.difference_amount),
       status: row.status,
       notes: row.notes,
+      openedAt: row.opened_at,
+      closedAt: row.closed_at,
     };
   }
 
-  private toMovement(row: CashMovementRow) {
+  private toMovement(row: any) {
     return {
       cashMovementId: row.cash_movement_id,
+      tenantId: row.tenant_id,
+      siteId: row.site_id,
       cashSessionId: row.cash_session_id,
-      movementDate: row.movement_date,
+      saleId: row.sale_id,
+      saleNumber: row.sale_number,
       movementType: row.movement_type,
-      amount: Number(row.amount),
-      currencyId: row.currency_id,
-      currencyCode: row.currency_code,
-      currencySymbol: row.currency_symbol,
-      referenceType: row.reference_type,
-      referenceId: row.reference_id,
-      description: row.description,
+      amount: Number(row.amount ?? 0),
+      reason: row.reason,
+      category: row.category,
       createdBy: row.created_by,
+      createdByName: row.created_by_name,
+      createdAt: row.created_at,
     };
+  }
+
+  private async safeQuery(traceId: string, step: string, query: string, params: unknown[], client?: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> }) {
+    try {
+      return await (client ?? this.db).query(query, params);
+    } catch (error) {
+      this.logDbError(traceId, step, query, params, error);
+      throw error;
+    }
+  }
+
+  private logTrace(traceId: string, step: string, query: string, params: unknown[]) {
+    console.log(`[${traceId}] ${step}`);
+    console.log(`[${traceId}] SQL ${query.trim()}`);
+    console.log(`[${traceId}] PARAMS ${this.maskParams(params)}`);
+  }
+
+  private logDbError(traceId: string, step: string, query: string, params: unknown[], error: unknown) {
+    const dbError = error as Error & { code?: string; detail?: string; table?: string; column?: string; constraint?: string; stack?: string };
+    console.error(`[${traceId}] ${step} FAILED`);
+    console.error(dbError);
+    if (dbError instanceof Error) {
+      console.error(dbError.message);
+      console.error(dbError.stack || 'N/A');
+    }
+    console.error(`PG CODE: ${dbError.code || 'N/A'}`);
+    console.error(`PG DETAIL: ${dbError.detail || 'N/A'}`);
+    console.error(`PG TABLE: ${dbError.table || 'N/A'}`);
+    console.error(`PG COLUMN: ${dbError.column || 'N/A'}`);
+    console.error(`PG CONSTRAINT: ${dbError.constraint || 'N/A'}`);
+    console.error(`SQL: ${query.trim()}`);
+    console.error(`PARAMS: ${this.maskParams(params)}`);
+  }
+
+  private maskParams(params: unknown[]) {
+    return JSON.stringify(
+      params.map((value) => {
+        if (typeof value === 'string' && value.length > 24) {
+          return `${value.slice(0, 8)}***${value.slice(-4)}`;
+        }
+        return value;
+      }),
+    );
+  }
+
+  private async hasColumn(tableName: string, columnName: string) {
+    const key = `${tableName}.${columnName}`;
+    if (this.schemaCache.has(key)) {
+      return this.schemaCache.get(key) ?? false;
+    }
+
+    const result = await this.db.query(
+      `
+      SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = $1
+          AND column_name = $2
+      ) AS exists
+      `,
+      [tableName, columnName],
+    );
+
+    const exists = Boolean(result.rows[0]?.exists);
+    this.schemaCache.set(key, exists);
+    return exists;
+  }
+
+  private async getOpenedByExpression(alias = 'cs') {
+    const hasOpenedBy = await this.hasColumn('cash_sessions', 'opened_by');
+    const hasUserId = await this.hasColumn('cash_sessions', 'user_id');
+    if (hasOpenedBy && hasUserId) {
+      return `COALESCE(${alias}.opened_by, ${alias}.user_id)`;
+    }
+    if (hasOpenedBy) {
+      return `${alias}.opened_by`;
+    }
+    return `${alias}.user_id`;
+  }
+
+  private writeCashOpenErrorLog(
+    filePath: string,
+    traceId: string,
+    user: AuthUser,
+    error: unknown,
+    steps: Array<{ step: string; query: string; params: unknown[] }>,
+  ) {
+    const dbError = error as Error & {
+      code?: string;
+      detail?: string;
+      table?: string;
+      column?: string;
+      constraint?: string;
+      stack?: string;
+      message?: string;
+    };
+    const payload = [
+      `timestamp=${new Date().toISOString()}`,
+      `traceId=${traceId}`,
+      `userId=${user.userId}`,
+      `tenantId=${user.tenantId}`,
+      `siteId=${user.siteId ?? 'N/A'}`,
+      `step=${steps[steps.length - 1]?.step ?? 'N/A'}`,
+      `SQLSTATE=${dbError.code || 'N/A'}`,
+      `message=${dbError.message || 'N/A'}`,
+      `detail=${dbError.detail || 'N/A'}`,
+      `table=${dbError.table || 'N/A'}`,
+      `column=${dbError.column || 'N/A'}`,
+      `constraint=${dbError.constraint || 'N/A'}`,
+      `query=${steps.map((s) => `${s.step}: ${s.query.trim()}`).join(' | ')}`,
+      `params=${steps.map((s) => `${s.step}: ${this.maskParams(s.params)}`).join(' | ')}`,
+      `stack=${dbError.stack || 'N/A'}`,
+    ].join('\n');
+
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, payload, { encoding: 'utf8' });
+    this.logDbError(traceId, steps[steps.length - 1]?.step ?? 'cash.open', steps[steps.length - 1]?.query ?? '', steps[steps.length - 1]?.params ?? [], error);
   }
 }

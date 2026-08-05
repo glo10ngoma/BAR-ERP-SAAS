@@ -137,23 +137,23 @@ export function FloatingSearchPopover<T>({
       onInput={(event) => { onOpen(); onChange(event.currentTarget.value); }}
     />
     {open && createPortal(
-      <div ref={popoverRef} className="article-popover floating-article-popover" style={{ left: position.left, top: position.top, width: position.width }}>
+      <div ref={popoverRef} className="item-popover floating-item-popover" style={{ left: position.left, top: position.top, width: position.width }}>
         <input
-          className="input compact-input article-popover-search"
+          className="input compact-input item-popover-search"
           placeholder={searchPlaceholder}
           value={value}
           autoFocus
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={handleKeys}
         />
-        <div className="article-popover-list">
-          <div className="article-popover-head">{columns.map((column) => <span key={column.header}>{column.header}</span>)}</div>
-          {visibleSuggestions.length === 0 && <div className="article-popover-empty">{emptyText}</div>}
-          {visibleSuggestions.map((suggestion, index) => <button className={`article-popover-option ${index === highlightedIndex ? 'selected' : ''}`} type="button" key={getKey(suggestion)} onMouseEnter={() => setHighlightedIndex(index)} onClick={() => choose(suggestion)}>
+        <div className="item-popover-list">
+          <div className="item-popover-head">{columns.map((column) => <span key={column.header}>{column.header}</span>)}</div>
+          {visibleSuggestions.length === 0 && <div className="item-popover-empty">{emptyText}</div>}
+          {visibleSuggestions.map((suggestion, index) => <button className={`item-popover-option ${index === highlightedIndex ? 'selected' : ''}`} type="button" key={getKey(suggestion)} onMouseEnter={() => setHighlightedIndex(index)} onClick={() => choose(suggestion)}>
             {columns.map((column) => <span key={column.header}>{column.render(suggestion)}</span>)}
           </button>)}
         </div>
-        <div className="article-popover-footer"><span>{footerLabel}</span><strong>{visibleSuggestions.length ? `${visibleSuggestions.length} sur ${suggestions.length}` : `0 sur ${suggestions.length}`}</strong></div>
+        <div className="item-popover-footer"><span>{footerLabel}</span><strong>{visibleSuggestions.length ? `${visibleSuggestions.length} sur ${suggestions.length}` : `0 sur ${suggestions.length}`}</strong></div>
       </div>,
       document.body,
     )}

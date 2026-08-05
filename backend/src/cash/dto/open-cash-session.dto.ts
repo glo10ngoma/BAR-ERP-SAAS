@@ -1,23 +1,18 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { IsNumber, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 
 export class OpenCashSessionDto {
-  @ApiProperty()
-  @IsUUID()
-  siteId: string;
-
-  @ApiProperty()
+  @ApiPropertyOptional({ example: 10000 })
+  @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(0)
-  openingBalance: number;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsUUID()
-  cashRegisterId?: string;
+  openingAmount?: number;
 
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   notes?: string;
 }

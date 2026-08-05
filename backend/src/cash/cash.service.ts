@@ -9,27 +9,27 @@ import { OpenCashSessionDto } from './dto/open-cash-session.dto';
 export class CashService {
   constructor(private readonly repository: CashRepository) {}
 
-  findSessions(user: AuthUser) {
-    return this.repository.findSessions(user);
+  currentSession(user: AuthUser) {
+    return this.repository.currentSession(user);
   }
 
-  openSession(user: AuthUser, dto: OpenCashSessionDto) {
-    return this.repository.openSession(user, dto);
+  open(user: AuthUser, dto: OpenCashSessionDto) {
+    return this.repository.open(user, dto);
   }
 
-  currentSession(user: AuthUser, siteId?: string) {
-    return this.repository.currentSession(user, siteId);
+  close(user: AuthUser, dto: CloseCashSessionDto) {
+    return this.repository.close(user, dto);
   }
 
-  closeSession(user: AuthUser, id: string, dto: CloseCashSessionDto) {
-    return this.repository.closeSession(user, id, dto);
+  sessions(user: AuthUser) {
+    return this.repository.sessions(user);
   }
 
-  findMovements(user: AuthUser, sessionId?: string) {
-    return this.repository.findMovements(user, sessionId);
+  movements(user: AuthUser) {
+    return this.repository.movements(user);
   }
 
-  createExpense(user: AuthUser, dto: CreateCashExpenseDto) {
-    return this.repository.createExpense(user, dto);
+  expense(user: AuthUser, dto: CreateCashExpenseDto) {
+    return this.repository.expense(user, dto);
   }
 }

@@ -3,39 +3,38 @@ import { apiClient } from './apiClient';
 export type CashSession = {
   cashSessionId: string;
   siteId: string;
-  siteName: string | null;
-  userName: string | null;
-  registerName: string | null;
+  openedBy: string;
+  openedByName: string | null;
+  closedBy: string | null;
+  closedByName: string | null;
+  openingAmount: number;
+  closingAmount: number | null;
+  expectedAmount: number | null;
+  differenceAmount: number | null;
+  status: 'OPEN' | 'CLOSED';
+  notes: string | null;
   openedAt: string;
   closedAt: string | null;
-  openingBalance: number;
-  closingBalance: number | null;
-  expectedClosingBalance: number;
-  differenceAmount: number;
-  status: string;
-  notes: string | null;
 };
 
 export type CashMovement = {
   cashMovementId: string;
-  cashSessionId: string;
-  movementDate: string;
+  cashSessionId: string | null;
+  saleId: string | null;
+  saleNumber: string | null;
   movementType: string;
   amount: number;
-  currencyCode: string | null;
-  currencySymbol?: string | null;
-  referenceType: string | null;
-  description: string | null;
+  reason: string | null;
+  category: string | null;
+  createdByName: string | null;
+  createdAt: string;
 };
 
 export const cashService = {
-  getSessions: () => apiClient.get<CashSession[]>('/cash/sessions'),
-  getCurrentSession: (siteId?: string) =>
-    apiClient.get<CashSession | null>('/cash/sessions/current', { params: siteId ? { siteId } : undefined }),
-  openSession: (payload: Record<string, unknown>) => apiClient.post<CashSession>('/cash/sessions/open', payload),
-  closeSession: (sessionId: string, payload: Record<string, unknown>) =>
-    apiClient.post<CashSession>(`/cash/sessions/${sessionId}/close`, payload),
-  getMovements: (sessionId?: string) =>
-    apiClient.get<CashMovement[]>('/cash/movements', { params: sessionId ? { sessionId } : undefined }),
-  createExpense: (payload: Record<string, unknown>) => apiClient.post<CashMovement>('/cash/expenses', payload),
+  currentSession: () => apiClient.get<CashSession | null>('/cash/current-session'),
+  open: (payload: { openingAmount: number; notes?: string }) => apiClient.post<CashSession>('/cash/open', payload),
+  close: (payload: { countedAmount: number; notes?: string }) => apiClient.post<CashSession>('/cash/close', payload),
+  sessions: () => apiClient.get<CashSession[]>('/cash/sessions'),
+  movements: () => apiClient.get<CashMovement[]>('/cash/movements'),
+  expense: (payload: { amount: number; reason: string; category?: string }) => apiClient.post<CashMovement>('/cash/expense', payload),
 };

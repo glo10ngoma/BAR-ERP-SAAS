@@ -1,446 +1,465 @@
+import { existsSync, mkdirSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import { Injectable } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
-import { AccountingRepository } from '../accounting/accounting.repository';
 import { DatabaseService } from '../database/database.service';
-import { AddSaleItemFefoDto } from './dto/add-sale-item-fefo.dto';
-import { ApplyInsuranceDto } from './dto/apply-insurance.dto';
+import { AddSaleItemDto } from './dto/add-sale-item.dto';
 import { CreateSaleDto } from './dto/create-sale.dto';
-import { UpdateSaleDraftDto } from './dto/update-sale-draft.dto';
+import { UpdateSaleItemDto } from './dto/update-sale-item.dto';
 import { ValidateSaleDto } from './dto/validate-sale.dto';
+import { appendPosSalesLog } from '../pos/pos-error-log';
 
-type SaleRow = { sale_id: string; tenant_id: string; sale_number: string; sale_date: Date; customer_id: string | null; customer_name: string | null; organization_id?: string | null; organization_name?: string | null; membership_id?: string | null; plan_name?: string | null; coverage_percent?: string | null; site_id: string; site_name: string | null; currency_id: string; currency_code: string | null; currency_symbol: string | null; exchange_rate: string; subtotal: string; discount_amount?: string; insurance_covered_amount?: string; customer_payable_amount?: string; credit_amount?: string; total_amount: string; sale_type: string; status: string; created_by: string | null; created_at: Date; validated_at: Date | null };
-type ItemRow = { sale_item_id: string; tenant_id: string; sale_id: string; article_id: string; article_code: string | null; commercial_name: string | null; lot_id: string; lot_number: string | null; expiry_date: string | null; quantity: string; unit_price: string; line_total: string };
+type DbClient = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> };
 
 @Injectable()
 export class SalesRepository {
-  constructor(
-    private readonly db: DatabaseService,
-    private readonly accounting: AccountingRepository,
-  ) {}
+  constructor(private readonly db: DatabaseService) {}
 
-  async findAll(user: AuthUser) {
-    const r = await this.db.query<SaleRow>(
-      `SELECT s.sale_id, s.tenant_id, s.sale_number, s.sale_date, s.customer_id, c.customer_name,
-              s.organization_id, o.organization_name, s.membership_id, ip.plan_name, ip.coverage_percent,
-              s.site_id, st.site_name, s.currency_id, cur.currency_code,
-              CASE WHEN cur.currency_code='CDF' THEN 'FC' WHEN cur.currency_code='USD' THEN '$' ELSE cur.currency_code END AS currency_symbol,
-              s.exchange_rate, s.subtotal, s.discount_amount,
-              s.insurance_covered_amount, s.customer_payable_amount, s.credit_amount, s.total_amount,
-              s.sale_type, s.status, s.created_by, s.created_at, s.validated_at
-       FROM sales s
-       JOIN sites st ON st.site_id=s.site_id AND st.tenant_id=s.tenant_id
-       LEFT JOIN currencies cur ON cur.currency_id=s.currency_id
-       LEFT JOIN customers c ON c.customer_id=s.customer_id AND c.tenant_id=s.tenant_id
-       LEFT JOIN organizations o ON o.organization_id=s.organization_id AND o.tenant_id=s.tenant_id
-       LEFT JOIN customer_memberships cm ON cm.membership_id=s.membership_id AND cm.tenant_id=s.tenant_id
-       LEFT JOIN insurance_plans ip ON ip.plan_id=cm.plan_id
-       WHERE s.tenant_id=$1
-         AND ($2::uuid IS NULL OR s.site_id=$2::uuid)
-       ORDER BY s.sale_date DESC`,
-      [user.tenantId, user.siteId ?? null],
-    );
-    return r.rows.map(this.toSale);
+  private getPosErrorLogPath() {
+    return join(process.cwd(), 'logs', 'pos-sales-error.log');
   }
 
-  async findOne(user: AuthUser, id: string) {
-    const r = await this.db.query<SaleRow>(
-      `SELECT s.sale_id, s.tenant_id, s.sale_number, s.sale_date, s.customer_id, c.customer_name,
-              s.organization_id, o.organization_name, s.membership_id, ip.plan_name, ip.coverage_percent,
-              s.site_id, st.site_name, s.currency_id, cur.currency_code,
-              CASE WHEN cur.currency_code='CDF' THEN 'FC' WHEN cur.currency_code='USD' THEN '$' ELSE cur.currency_code END AS currency_symbol,
-              s.exchange_rate, s.subtotal, s.discount_amount,
-              s.insurance_covered_amount, s.customer_payable_amount, s.credit_amount, s.total_amount,
-              s.sale_type, s.status, s.created_by, s.created_at, s.validated_at
-       FROM sales s
-       JOIN sites st ON st.site_id=s.site_id AND st.tenant_id=s.tenant_id
-       LEFT JOIN currencies cur ON cur.currency_id=s.currency_id
-       LEFT JOIN customers c ON c.customer_id=s.customer_id AND c.tenant_id=s.tenant_id
-       LEFT JOIN organizations o ON o.organization_id=s.organization_id AND o.tenant_id=s.tenant_id
-       LEFT JOIN customer_memberships cm ON cm.membership_id=s.membership_id AND cm.tenant_id=s.tenant_id
-       LEFT JOIN insurance_plans ip ON ip.plan_id=cm.plan_id
-       WHERE s.tenant_id=$1 AND s.sale_id=$2
-         AND ($3::uuid IS NULL OR s.site_id=$3::uuid)
-       LIMIT 1`,
-      [user.tenantId, id, user.siteId ?? null],
+  private safeValue(value: unknown): unknown {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      if (value.length > 120 && value.includes('.')) return '***';
+      return value;
+    }
+    if (Array.isArray(value)) return value.map((item) => this.safeValue(item));
+    if (typeof value === 'object') return '[object]';
+    return value;
+  }
+
+  private writePosErrorLog(entry: Record<string, unknown>) {
+    const logPath = this.getPosErrorLogPath();
+    const logDir = dirname(logPath);
+    if (!existsSync(logDir)) {
+      mkdirSync(logDir, { recursive: true });
+    }
+    writeFileSync(logPath, `${JSON.stringify(entry, null, 2)}\n`, 'utf8');
+  }
+
+  private async hasColumn(table: string, column: string) {
+    const result = await this.db.query(
+      `
+      SELECT 1
+      FROM information_schema.columns
+      WHERE table_schema='public'
+        AND table_name=$1
+        AND column_name=$2
+      LIMIT 1
+      `,
+      [table, column],
     );
-    if (!r.rows[0]) return null;
-    return { ...this.toSale(r.rows[0]), items: await this.findItems(user, id), payments: await this.findPayments(user, id) };
+    return result.rows.length > 0;
+  }
+
+  private async getSaleActorExpression() {
+    const hasCreatedBy = await this.hasColumn('sales', 'created_by');
+    const hasUserId = await this.hasColumn('sales', 'user_id');
+    if (hasCreatedBy && hasUserId) return 'COALESCE(s.created_by, s.user_id)';
+    if (hasCreatedBy) return 's.created_by';
+    if (hasUserId) return 's.user_id';
+    return 'NULL';
+  }
+
+  private logPgError(traceId: string, step: string, error: any, sql?: string, params?: unknown[]) {
+    const entry = {
+      timestamp: new Date().toISOString(),
+      traceId,
+      step,
+      sqlstate: error?.code ?? null,
+      message: error?.message ?? String(error),
+      detail: error?.detail ?? null,
+      table: error?.table ?? null,
+      column: error?.column ?? null,
+      constraint: error?.constraint ?? null,
+      sql: sql ?? null,
+      params: params ? params.map((value) => this.safeValue(value)) : null,
+      stack: error instanceof Error ? error.stack : null,
+    };
+    console.error('====== POS SALE ERROR ======');
+    console.error(JSON.stringify(entry, null, 2));
+    this.writePosErrorLog(entry);
+  }
+
+  async posProducts(user: AuthUser, categoryId?: string) {
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    const result = await this.db.query(
+      `
+      SELECT p.product_id, p.name, p.sku, p.barcode, p.category_id, c.name AS category_name,
+             p.sale_price, p.unit, COALESCE(s.quantity, 0) AS stock_quantity
+      FROM products p
+      LEFT JOIN product_categories c ON c.category_id=p.category_id AND c.tenant_id=p.tenant_id
+      LEFT JOIN stocks s ON s.product_id=p.product_id AND s.tenant_id=p.tenant_id AND s.site_id=$2
+      WHERE p.tenant_id=$1 AND p.is_active=true
+        AND ($3::uuid IS NULL OR p.category_id=$3::uuid)
+      ORDER BY c.name NULLS LAST, p.name ASC
+      `,
+      [user.tenantId, user.siteId, categoryId ?? null],
+    );
+    return result.rows.map((row) => ({
+      productId: row.product_id,
+      name: row.name,
+      sku: row.sku,
+      barcode: row.barcode,
+      categoryId: row.category_id,
+      categoryName: row.category_name,
+      salePrice: Number(row.sale_price),
+      unit: row.unit,
+      stockQuantity: Number(row.stock_quantity),
+    }));
+  }
+
+  async findAll(user: AuthUser) {
+    const actorExpr = await this.getSaleActorExpression();
+    const result = await this.db.query(
+      `
+      SELECT s.sale_id, s.tenant_id, s.site_id, s.sale_number, s.status, s.total_amount,
+             s.paid_amount, s.change_amount, s.payment_method, ${actorExpr} AS created_by, u.full_name AS seller_name,
+             s.validated_by, s.validated_at, s.sold_at, s.created_at, s.updated_at
+      FROM sales s
+      LEFT JOIN users u ON u.user_id=${actorExpr} AND u.tenant_id=s.tenant_id
+      WHERE s.tenant_id=$1 AND ($2::uuid IS NULL OR s.site_id=$2::uuid)
+      ORDER BY s.created_at DESC
+      LIMIT 300
+      `,
+      [user.tenantId, user.siteId ?? null],
+    );
+    return result.rows.map(this.toSaleSummary);
+  }
+
+  async dailySummary(user: AuthUser) {
+    const result = await this.db.query(
+      `
+      SELECT COUNT(*)::int AS sales_count,
+             COALESCE(SUM(total_amount), 0) AS total_amount,
+             COALESCE(SUM(paid_amount), 0) AS paid_amount
+      FROM sales
+      WHERE tenant_id=$1
+        AND ($2::uuid IS NULL OR site_id=$2::uuid)
+        AND status='VALIDATED'
+        AND validated_at::date = CURRENT_DATE
+      `,
+      [user.tenantId, user.siteId ?? null],
+    );
+    return {
+      salesCount: Number(result.rows[0]?.sales_count ?? 0),
+      totalAmount: Number(result.rows[0]?.total_amount ?? 0),
+      paidAmount: Number(result.rows[0]?.paid_amount ?? 0),
+    };
+  }
+
+  async findOne(user: AuthUser, saleId: string) {
+    const sale = await this.findHeader(user, saleId);
+    if (!sale) return null;
+    const items = await this.db.query(
+      `
+      SELECT si.sale_item_id, si.product_id, p.name AS product_name, si.quantity, si.unit_price, si.line_total
+      FROM sale_items si
+      JOIN products p ON p.product_id=si.product_id AND p.tenant_id=si.tenant_id
+      WHERE si.tenant_id=$1 AND si.sale_id=$2
+      ORDER BY si.created_at ASC
+      `,
+      [user.tenantId, saleId],
+    );
+    return { ...sale, items: items.rows.map(this.toSaleItem) };
   }
 
   async create(user: AuthUser, dto: CreateSaleDto) {
-    const currencyId = dto.currencyId ?? await this.defaultCurrencyId();
-    await this.assertRelations(user, dto.siteId, currencyId, dto.customerId, dto.exchangeRate);
-    const number = `SAL-${Date.now()}`;
-    const r = await this.db.query<SaleRow>(
-      `INSERT INTO sales (tenant_id, sale_number, site_id, customer_id, currency_id, exchange_rate, sale_type, created_by)
-       VALUES ($1,$2,$3,$4,$5,$8,$7,$6)
-       RETURNING sale_id, tenant_id, sale_number, sale_date, customer_id, NULL::text AS customer_name, organization_id, membership_id, site_id, NULL::text AS site_name, currency_id, NULL::text AS currency_code, NULL::text AS currency_symbol, exchange_rate, subtotal, insurance_covered_amount, customer_payable_amount, credit_amount, total_amount, sale_type, status, created_by, created_at, validated_at`,
-      [user.tenantId, number, dto.siteId, dto.customerId ?? null, currencyId, user.userId, dto.saleType ?? 'CASH', dto.exchangeRate ?? 1],
-    );
-    return this.findOne(user, r.rows[0].sale_id);
-  }
-
-  async updateDraft(user: AuthUser, saleId: string, dto: UpdateSaleDraftDto) {
-    const sale = await this.findOne(user, saleId);
-    if (!sale) return null;
-    if (sale.status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
-
-    const nextSaleType = dto.saleType ?? sale.saleType;
-    const nextCustomerId = dto.customerId === undefined ? sale.customerId : dto.customerId;
-    if (nextSaleType === 'INSURANCE' && !nextCustomerId) throw new Error('CUSTOMER_REQUIRED_FOR_INSURANCE');
-    if (nextCustomerId) await this.assertCustomer(user, nextCustomerId);
-
-    await this.db.query(
-      `UPDATE sales
-       SET customer_id=$3,
-           sale_type=$4,
-           organization_id=NULL,
-           membership_id=NULL,
-           insurance_covered_amount=0,
-           credit_amount=0,
-           customer_payable_amount=total_amount
-       WHERE tenant_id=$1 AND sale_id=$2`,
-      [user.tenantId, saleId, nextCustomerId ?? null, nextSaleType],
-    );
-    await this.db.query(
-      `UPDATE sale_items
-       SET coverage_percent=0,
-           covered_amount=0,
-           patient_amount=line_total
-       WHERE tenant_id=$1 AND sale_id=$2`,
-      [user.tenantId, saleId],
-    );
-    return this.findOne(user, saleId);
-  }
-
-  async addItemFefo(user: AuthUser, saleId: string, dto: AddSaleItemFefoDto) {
-    const sale = await this.findOne(user, saleId);
-    if (!sale) return null;
-    if (sale.status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
-    await this.assertArticle(user, dto.articleId);
-
-    const available = await this.db.query<{ lot_id: string; selling_price: string; expiry_date: string; quantity_available: string }>(
-      `SELECT l.lot_id, l.selling_price, l.expiry_date, SUM(st.quantity_available)::numeric AS quantity_available
-       FROM lots l
-       JOIN stocks st ON st.lot_id=l.lot_id AND st.tenant_id=l.tenant_id
-       WHERE l.tenant_id=$1 AND l.article_id=$2 AND st.site_id=$3
-         AND st.quantity_available > 0 AND l.expiry_date > CURRENT_DATE AND l.is_blocked=false
-       GROUP BY l.lot_id
-       ORDER BY l.expiry_date ASC`,
-      [user.tenantId, dto.articleId, sale.siteId],
-    );
-    let remaining = dto.quantity;
-    for (const lot of available.rows) {
-      if (remaining <= 0) break;
-      const existing = await this.db.query<{ sale_item_id: string; quantity: string }>(
-        `SELECT sale_item_id, quantity
-         FROM sale_items
-         WHERE tenant_id=$1 AND sale_id=$2 AND article_id=$3 AND lot_id=$4
-         ORDER BY sale_item_id`,
-        [user.tenantId, saleId, dto.articleId, lot.lot_id],
-      );
-      const existingQuantity = existing.rows.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0);
-      const stillAvailable = Number(lot.quantity_available) - existingQuantity;
-      if (stillAvailable <= 0) continue;
-
-      const take = Math.min(remaining, stillAvailable);
-      const price = Number(lot.selling_price);
-      if (existing.rows[0]) {
-        const nextQuantity = existingQuantity + take;
-        await this.db.query(
-          `UPDATE sale_items
-           SET quantity=$5,
-               unit_price=$6,
-               patient_amount=$7,
-               line_total=$7
-           WHERE tenant_id=$1 AND sale_id=$2 AND sale_item_id=$3 AND lot_id=$4`,
-          [user.tenantId, saleId, existing.rows[0].sale_item_id, lot.lot_id, nextQuantity, price, nextQuantity * price],
-        );
-        if (existing.rows.length > 1) {
-          await this.db.query(
-            `DELETE FROM sale_items
-             WHERE tenant_id=$1 AND sale_id=$2 AND lot_id=$3 AND article_id=$4 AND sale_item_id <> $5`,
-            [user.tenantId, saleId, lot.lot_id, dto.articleId, existing.rows[0].sale_item_id],
-          );
-        }
-      } else {
-        await this.db.query(
-          `INSERT INTO sale_items (tenant_id, sale_id, article_id, lot_id, quantity, unit_price, patient_amount, line_total)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$7)`,
-          [user.tenantId, saleId, dto.articleId, lot.lot_id, take, price, take * price],
-        );
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    const traceId = `POS-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      appendPosSalesLog({ timestamp: new Date().toISOString(), traceId, step: 'POS CREATE REPOSITORY START', params: ['<tenantId>', '<siteId>', '<notes>', '<userId>'] });
+      const saleNumber = await this.nextSaleNumber(user.tenantId);
+      appendPosSalesLog({ timestamp: new Date().toISOString(), traceId, step: 'POS CREATE NEXT SALE NUMBER OK', params: ['<saleNumber>'] });
+      const hasCreatedBy = await this.hasColumn('sales', 'created_by');
+      const hasUserId = await this.hasColumn('sales', 'user_id');
+      appendPosSalesLog({ timestamp: new Date().toISOString(), traceId, step: 'POS CREATE COLUMN CHECK', params: [hasCreatedBy, hasUserId] });
+      const columns = ['tenant_id', 'site_id', 'sale_number', 'status', 'notes'];
+      const values = ['$1', '$2', '$3', "'DRAFT'", '$4'];
+      const params: unknown[] = [user.tenantId, user.siteId, saleNumber, dto.notes?.trim() || null];
+      if (hasCreatedBy) {
+        columns.push('created_by');
+        values.push('$5');
+        params.push(user.userId);
       }
-      remaining -= take;
+      if (hasUserId) {
+        columns.push('user_id');
+        values.push(hasCreatedBy ? '$5' : '$5');
+        if (!hasCreatedBy) params.push(user.userId);
+      }
+      const sql = `
+      INSERT INTO sales (${columns.join(', ')})
+      VALUES (${values.join(',')})
+      RETURNING sale_id
+      `;
+      appendPosSalesLog({ timestamp: new Date().toISOString(), traceId, step: 'POS CREATE INSERT SQL', sql, params: this.safeValue(params) as unknown[] });
+      const result = await this.db.query(sql, params);
+      appendPosSalesLog({ timestamp: new Date().toISOString(), traceId, step: 'POS CREATE INSERT OK', params: [result.rows[0]?.sale_id ?? null] });
+      return this.findOne(user, result.rows[0].sale_id);
+    } catch (error) {
+      this.logPgError(traceId, 'create sale draft', error, 'CREATE SALE FLOW', [
+        user.tenantId,
+        user.siteId,
+        dto.notes?.trim() || null,
+        user.userId,
+      ]);
+      throw error;
     }
-    if (remaining > 0) throw new Error('STOCK_INSUFFICIENT');
-    await this.recalculateTotal(user, saleId);
-    return this.findOne(user, saleId);
   }
 
-  async applyInsurance(user: AuthUser, saleId: string, dto: ApplyInsuranceDto) {
-    const sale = await this.findOne(user, saleId);
+  async addItem(user: AuthUser, saleId: string, dto: AddSaleItemDto) {
+    const sale = await this.findHeader(user, saleId);
     if (!sale) return null;
-    if (sale.status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
-    if (!sale.customerId) throw new Error('CUSTOMER_REQUIRED_FOR_INSURANCE');
-
-    const membership = await this.db.query<{ membership_id: string; organization_id: string; plan_id: string; coverage_percent: string }>(
-      `SELECT cm.membership_id, cm.organization_id, cm.plan_id, ip.coverage_percent
-       FROM customer_memberships cm
-       JOIN customers c ON c.customer_id=cm.customer_id AND c.tenant_id=cm.tenant_id
-       JOIN organizations o ON o.organization_id=cm.organization_id AND o.tenant_id=cm.tenant_id
-       JOIN insurance_plans ip ON ip.plan_id=cm.plan_id AND ip.organization_id=cm.organization_id
-       WHERE cm.tenant_id=$1 AND cm.membership_id=$2 AND cm.customer_id=$3
-         AND cm.is_active=true AND o.is_active=true AND ip.is_active=true
-         AND (cm.valid_from IS NULL OR cm.valid_from <= CURRENT_DATE)
-         AND (cm.valid_to IS NULL OR cm.valid_to >= CURRENT_DATE)
-       LIMIT 1`,
-      [user.tenantId, dto.membershipId, sale.customerId],
-    );
-    const current = membership.rows[0];
-    if (!current) throw new Error('MEMBERSHIP_NOT_ACTIVE');
-    const coverage = Number(current.coverage_percent);
-    if (coverage < 0 || coverage > 100) throw new Error('INSURANCE_PLAN_NOT_ACTIVE');
-
+    this.assertDraft(sale.status);
+    const product = await this.getProduct(user, dto.productId);
     await this.db.query(
-      `UPDATE sale_items
-       SET coverage_percent=$3,
-           covered_amount=ROUND(line_total * $3 / 100, 2),
-           patient_amount=line_total - ROUND(line_total * $3 / 100, 2)
-       WHERE tenant_id=$1 AND sale_id=$2`,
-      [user.tenantId, saleId, coverage],
+      `
+      INSERT INTO sale_items (tenant_id, sale_id, product_id, quantity, unit_price, line_total)
+      VALUES ($1,$2,$3,$4,$5,$6)
+      `,
+      [user.tenantId, saleId, dto.productId, dto.quantity, product.salePrice, dto.quantity * product.salePrice],
     );
-    await this.db.query(
-      `UPDATE sales
-       SET sale_type='INSURANCE',
-           organization_id=$3,
-           membership_id=$4,
-           insurance_covered_amount=COALESCE((SELECT SUM(covered_amount) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0),
-           customer_payable_amount=COALESCE((SELECT SUM(patient_amount) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0),
-           credit_amount=COALESCE((SELECT SUM(covered_amount) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0),
-           total_amount=COALESCE((SELECT SUM(line_total) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0)
-       WHERE tenant_id=$1 AND sale_id=$2`,
-      [user.tenantId, saleId, current.organization_id, current.membership_id],
-    );
+    await this.recalculateTotal(user.tenantId, saleId);
     return this.findOne(user, saleId);
   }
 
   async removeItem(user: AuthUser, saleId: string, itemId: string) {
-    const sale = await this.findOne(user, saleId);
+    const sale = await this.findHeader(user, saleId);
     if (!sale) return null;
-    if (sale.status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
-    await this.db.query(`DELETE FROM sale_items WHERE tenant_id=$1 AND sale_id=$2 AND sale_item_id=$3`, [user.tenantId, saleId, itemId]);
-    await this.recalculateTotal(user, saleId);
+    this.assertDraft(sale.status);
+    await this.db.query('DELETE FROM sale_items WHERE tenant_id=$1 AND sale_id=$2 AND sale_item_id=$3', [user.tenantId, saleId, itemId]);
+    await this.recalculateTotal(user.tenantId, saleId);
     return this.findOne(user, saleId);
   }
 
-  async cancel(user: AuthUser, saleId: string) {
-    const sale = await this.findOne(user, saleId);
+  async updateItem(user: AuthUser, saleId: string, itemId: string, dto: UpdateSaleItemDto) {
+    const sale = await this.findHeader(user, saleId);
     if (!sale) return null;
-    if (sale.status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
-    await this.db.query(`UPDATE sales SET status='CANCELLED' WHERE tenant_id=$1 AND sale_id=$2`, [user.tenantId, saleId]);
+    this.assertDraft(sale.status);
+    const item = await this.db.query(
+      `
+      SELECT si.sale_item_id, si.unit_price
+      FROM sale_items si
+      WHERE si.tenant_id=$1 AND si.sale_id=$2 AND si.sale_item_id=$3
+      LIMIT 1
+      `,
+      [user.tenantId, saleId, itemId],
+    );
+    if (!item.rows[0]) throw new Error('SALE_ITEM_NOT_FOUND');
+    const unitPrice = Number(item.rows[0].unit_price);
+    await this.db.query(
+      `
+      UPDATE sale_items
+      SET quantity=$4, line_total=$5
+      WHERE tenant_id=$1 AND sale_id=$2 AND sale_item_id=$3
+      `,
+      [user.tenantId, saleId, itemId, dto.quantity, dto.quantity * unitPrice],
+    );
+    await this.recalculateTotal(user.tenantId, saleId);
     return this.findOne(user, saleId);
   }
 
   async validate(user: AuthUser, saleId: string, dto: ValidateSaleDto) {
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
     await this.db.transaction(async (client) => {
-      const saleResult = await client.query<SaleRow>(
-        `SELECT sale_id, tenant_id, sale_number, sale_date, customer_id, NULL::text AS customer_name,
-                organization_id, membership_id, site_id, NULL::text AS site_name, currency_id, NULL::text AS currency_code, NULL::text AS currency_symbol, exchange_rate, subtotal,
-                insurance_covered_amount, customer_payable_amount, credit_amount, total_amount,
-                sale_type, status, created_by, created_at, validated_at
-         FROM sales WHERE tenant_id=$1 AND sale_id=$2
-           AND ($3::uuid IS NULL OR site_id=$3::uuid)
-         FOR UPDATE`,
-        [user.tenantId, saleId, user.siteId ?? null],
+      const header = await client.query(
+        'SELECT sale_id, status FROM sales WHERE tenant_id=$1 AND sale_id=$2 AND site_id=$3 FOR UPDATE',
+        [user.tenantId, saleId, user.siteId],
       );
-      const sale = saleResult.rows[0];
+      const sale = header.rows[0];
       if (!sale) throw new Error('SALE_NOT_FOUND');
-      if (sale.status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
-      const total = Number(sale.total_amount);
-      const patientPayable = sale.sale_type === 'INSURANCE' ? Number(sale.customer_payable_amount ?? 0) : total;
-      const insuranceCovered = Number(sale.insurance_covered_amount ?? 0);
-      if (total <= 0) throw new Error('SALE_HAS_NO_ITEMS');
-      if (sale.sale_type === 'INSURANCE' && (!sale.customer_id || !sale.organization_id || !sale.membership_id || insuranceCovered <= 0)) throw new Error('MEMBERSHIP_NOT_ACTIVE');
-      if (dto.amountPaid < patientPayable) throw new Error('PAYMENT_INSUFFICIENT');
-
-      const items = await client.query<ItemRow>(
-        `SELECT si.sale_item_id, si.tenant_id, si.sale_id, si.article_id, NULL::text AS article_code,
-                NULL::text AS commercial_name, si.lot_id, NULL::text AS lot_number, NULL::date AS expiry_date,
-                si.quantity, si.unit_price, si.line_total
-         FROM sale_items si WHERE si.tenant_id=$1 AND si.sale_id=$2`,
+      this.assertDraft(sale.status);
+      const cashSession = await client.query(
+        `
+        SELECT cash_session_id
+        FROM cash_sessions
+        WHERE tenant_id=$1 AND site_id=$2 AND opened_by=$3 AND status='OPEN'
+        ORDER BY opened_at DESC
+        LIMIT 1
+        FOR UPDATE
+        `,
+        [user.tenantId, user.siteId, user.userId],
+      );
+      const cashSessionId = cashSession.rows[0]?.cash_session_id;
+      if (!cashSessionId) throw new Error('CASH_SESSION_NOT_OPEN');
+      const items = await client.query(
+        `
+        SELECT si.product_id, si.quantity, si.unit_price, si.line_total, p.name
+        FROM sale_items si
+        JOIN products p ON p.product_id=si.product_id AND p.tenant_id=si.tenant_id
+        WHERE si.tenant_id=$1 AND si.sale_id=$2
+        `,
         [user.tenantId, saleId],
       );
       if (!items.rows.length) throw new Error('SALE_HAS_NO_ITEMS');
-
+      const total = items.rows.reduce((sum, item) => sum + Number(item.line_total), 0);
+      if (dto.amountPaid < total) throw new Error('PAYMENT_INSUFFICIENT');
       for (const item of items.rows) {
-        const stock = await client.query<{ stock_id: string; quantity_available: string; expiry_date: string; is_blocked: boolean }>(
-          `SELECT st.stock_id, st.quantity_available, l.expiry_date, l.is_blocked
-           FROM stocks st
-           JOIN lots l ON l.lot_id=st.lot_id AND l.tenant_id=st.tenant_id
-           WHERE st.tenant_id=$1 AND st.site_id=$2 AND st.lot_id=$3
-           FOR UPDATE`,
-          [user.tenantId, sale.site_id, item.lot_id],
-        );
-        const row = stock.rows[0];
-        if (!row || Number(row.quantity_available) < Number(item.quantity)) throw new Error('STOCK_INSUFFICIENT');
-        if (new Date(row.expiry_date) <= new Date()) throw new Error('LOT_EXPIRED');
-        if (row.is_blocked) throw new Error('LOT_BLOCKED');
-        await client.query(`UPDATE stocks SET quantity_available=quantity_available-$4, updated_at=CURRENT_TIMESTAMP WHERE tenant_id=$1 AND site_id=$2 AND lot_id=$3`, [user.tenantId, sale.site_id, item.lot_id, item.quantity]);
-        await client.query(
-          `INSERT INTO stock_movements (tenant_id, site_id, article_id, lot_id, movement_type, quantity, reference_type, reference_id, notes, user_id)
-           VALUES ($1,$2,$3,$4,'SALE_OUT',$5,'SALE',$6,$7,$8)`,
-          [user.tenantId, sale.site_id, item.article_id, item.lot_id, item.quantity, sale.sale_id, `Validation vente ${sale.sale_number}`, user.userId],
-        );
+        await this.decreaseStock(client, user, item.product_id, Number(item.quantity), saleId);
       }
-
-      const methodId = dto.paymentMethodId ?? (await this.defaultPaymentMethodId(client));
-      if (patientPayable > 0) {
-        await client.query(
-          `INSERT INTO payments (tenant_id, sale_id, payment_method_id, currency_id, amount, reference_payment, received_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [user.tenantId, saleId, methodId, sale.currency_id, dto.amountPaid, dto.referencePayment ?? null, user.userId],
-        );
-      }
-      if ((sale.sale_type === 'CASH' || sale.sale_type === 'INSURANCE') && dto.amountPaid > 0) {
-        const session = await client.query<{ cash_session_id: string }>(
-          `SELECT cash_session_id
-           FROM cash_sessions
-           WHERE tenant_id=$1 AND site_id=$2 AND user_id=$3 AND status='OPEN'
-           ORDER BY opened_at DESC
-           LIMIT 1`,
-          [user.tenantId, sale.site_id, user.userId],
-        );
-        if (session.rows[0]) {
-          await client.query(
-            `INSERT INTO cash_movements (
-               tenant_id, cash_session_id, movement_type, amount, currency_id,
-               reference_type, reference_id, description, created_by
-             )
-             VALUES ($1,$2,'SALE_PAYMENT',$3,$4,'SALE',$5,$6,$7)`,
-            [
-              user.tenantId,
-              session.rows[0].cash_session_id,
-              dto.amountPaid,
-              sale.currency_id,
-              sale.sale_id,
-              `Paiement vente ${sale.sale_number}`,
-              user.userId,
-            ],
-          );
-        }
-      }
-      if (sale.sale_type === 'INSURANCE' && insuranceCovered > 0) {
-        await client.query(
-          `INSERT INTO accounts_receivable (
-             tenant_id, sale_id, customer_id, organization_id, currency_id, receivable_type,
-             invoice_number, due_date, amount_due, amount_paid, balance, status, notes, created_by
-           )
-           VALUES ($1,$2,$3,$4,$5,'INSURANCE_CLAIM',$6,CURRENT_DATE + INTERVAL '30 days',$7,0,$7,'OPEN',$8,$9)`,
-          [user.tenantId, saleId, sale.customer_id, sale.organization_id, sale.currency_id, `AR-${sale.sale_number}`, insuranceCovered, `Creance assurance vente ${sale.sale_number}`, user.userId],
-        );
-      }
-      const accountingLines = [
-        ...(patientPayable > 0 ? [{ accountCode: '57', debit: patientPayable, description: `Encaissement vente ${sale.sale_number}` }] : []),
-        ...(sale.sale_type === 'INSURANCE' && insuranceCovered > 0 ? [{ accountCode: '41', debit: insuranceCovered, description: `Creance assurance vente ${sale.sale_number}` }] : []),
-        { accountCode: '70', credit: total, description: `Vente marchandises ${sale.sale_number}` },
-      ];
-      await this.accounting.createAutomaticEntry(client, user, {
-        journalCode: 'VEN',
-        referenceType: 'SALE',
-        referenceId: sale.sale_id,
-        description: `Validation vente ${sale.sale_number}`,
-        lines: accountingLines,
-      });
-      await client.query(`UPDATE sales SET status='VALIDATED', validated_at=CURRENT_TIMESTAMP WHERE tenant_id=$1 AND sale_id=$2`, [user.tenantId, saleId]);
       await client.query(
-        `INSERT INTO audit_logs (tenant_id, user_id, table_name, record_id, action_type, new_value)
-         VALUES ($1,$2,'sales',$3,'VALIDATE',$4::jsonb)`,
-        [user.tenantId, user.userId, saleId, JSON.stringify({ status: 'VALIDATED', saleNumber: sale.sale_number })],
+        `
+        UPDATE sales
+        SET status='VALIDATED', total_amount=$4, paid_amount=$5, change_amount=$6,
+            payment_method=$7, validated_by=$3, validated_at=CURRENT_TIMESTAMP,
+            sold_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+        WHERE tenant_id=$1 AND sale_id=$2
+        `,
+        [user.tenantId, saleId, user.userId, total, dto.amountPaid, dto.amountPaid - total, dto.paymentMethod],
+      );
+      await client.query(
+        `
+        INSERT INTO cash_movements (tenant_id, site_id, cash_session_id, sale_id, movement_type, amount, reason, created_by)
+        VALUES ($1,$2,$3,$4,'SALE_PAYMENT',$5,'Paiement vente POS',$6)
+        `,
+        [user.tenantId, user.siteId, cashSessionId, saleId, dto.amountPaid, user.userId],
       );
     });
     return this.findOne(user, saleId);
   }
 
-  private async defaultPaymentMethodId(client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<{ payment_method_id: string }> }> }) {
-    const result = await client.query(`SELECT payment_method_id FROM payment_methods WHERE method_code='CASH' LIMIT 1`);
-    if (!result.rows[0]) throw new Error('PAYMENT_METHOD_NOT_FOUND');
-    return result.rows[0].payment_method_id;
+  async cancel(user: AuthUser, saleId: string) {
+    const sale = await this.findHeader(user, saleId);
+    if (!sale) return null;
+    this.assertDraft(sale.status);
+    await this.db.query("UPDATE sales SET status='CANCELLED', updated_at=CURRENT_TIMESTAMP WHERE tenant_id=$1 AND sale_id=$2", [user.tenantId, saleId]);
+    return this.findOne(user, saleId);
   }
 
-  private async findItems(user: AuthUser, saleId: string) {
-    const r = await this.db.query<ItemRow>(
-      `SELECT si.sale_item_id, si.tenant_id, si.sale_id, si.article_id, a.article_code, a.commercial_name,
-              si.lot_id, l.lot_number, l.expiry_date, si.quantity, si.unit_price, si.line_total
-       FROM sale_items si
-       JOIN articles a ON a.article_id=si.article_id AND a.tenant_id=si.tenant_id
-       JOIN lots l ON l.lot_id=si.lot_id AND l.tenant_id=si.tenant_id
-       WHERE si.tenant_id=$1 AND si.sale_id=$2 ORDER BY si.sale_item_id`,
-      [user.tenantId, saleId],
+  async ticket(user: AuthUser, saleId: string) {
+    const sale = await this.findOne(user, saleId);
+    if (!sale) return null;
+    if (sale.status !== 'VALIDATED') throw new Error('SALE_NOT_VALIDATED');
+    const settings = await this.db.query(
+      `
+      SELECT business_name, address, phone, receipt_footer
+      FROM settings
+      WHERE tenant_id=$1 AND site_id IS NOT DISTINCT FROM $2::uuid
+      LIMIT 1
+      `,
+      [user.tenantId, sale.siteId],
     );
-    return r.rows.map(this.toItem);
+    const business = settings.rows[0] ?? {};
+    return {
+      businessName: business.business_name ?? 'BAR ERP SAAS',
+      address: business.address ?? null,
+      phone: business.phone ?? null,
+      ticketNumber: sale.saleNumber,
+      dateTime: sale.validatedAt,
+      sellerName: sale.sellerName,
+      lines: sale.items,
+      totalAmount: sale.totalAmount,
+      amountPaid: sale.paidAmount,
+      changeAmount: sale.changeAmount,
+      paymentMethod: sale.paymentMethod,
+      receiptFooter: business.receipt_footer ?? null,
+    };
   }
 
-  private async findPayments(user: AuthUser, saleId: string) {
-    const r = await this.db.query(
-      `SELECT p.payment_id, p.sale_id, p.payment_date, p.payment_method_id, pm.method_name, p.currency_id, cur.currency_code,
-              CASE WHEN cur.currency_code='CDF' THEN 'FC' WHEN cur.currency_code='USD' THEN '$' ELSE cur.currency_code END AS currency_symbol,
-              p.amount, p.reference_payment, p.received_by, u.full_name AS received_by_name
-       FROM payments p JOIN payment_methods pm ON pm.payment_method_id=p.payment_method_id
-       LEFT JOIN currencies cur ON cur.currency_id=p.currency_id
-       LEFT JOIN users u ON u.user_id=p.received_by AND u.tenant_id=p.tenant_id
-       WHERE p.tenant_id=$1 AND p.sale_id=$2 ORDER BY p.payment_date`,
-      [user.tenantId, saleId],
+  private async decreaseStock(client: DbClient, user: AuthUser, productId: string, quantity: number, saleId: string) {
+    const current = await client.query(
+      'SELECT quantity FROM stocks WHERE tenant_id=$1 AND site_id=$2 AND product_id=$3 FOR UPDATE',
+      [user.tenantId, user.siteId, productId],
     );
-    return r.rows.map((row) => ({ paymentId: row.payment_id, saleId: row.sale_id, paymentDate: row.payment_date, paymentMethodId: row.payment_method_id, methodName: row.method_name, currencyId: row.currency_id, currencyCode: row.currency_code, currencySymbol: row.currency_symbol, amount: Number(row.amount), referencePayment: row.reference_payment, receivedBy: row.received_by, receivedByName: row.received_by_name }));
+    const available = Number(current.rows[0]?.quantity ?? 0);
+    if (available < quantity) throw new Error('STOCK_INSUFFICIENT');
+    await client.query(
+      'UPDATE stocks SET quantity=$4, updated_at=CURRENT_TIMESTAMP WHERE tenant_id=$1 AND site_id=$2 AND product_id=$3',
+      [user.tenantId, user.siteId, productId, available - quantity],
+    );
+    await client.query(
+      `
+      INSERT INTO stock_movements (tenant_id, site_id, product_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+      VALUES ($1,$2,$3,'SALE_OUT',$4,'SALE',$5,'Validation vente',$6)
+      `,
+      [user.tenantId, user.siteId, productId, quantity, saleId, user.userId],
+    );
   }
 
-  private async recalculateTotal(user: AuthUser, saleId: string) {
+  private async getProduct(user: AuthUser, productId: string) {
+    const result = await this.db.query(
+      'SELECT product_id, sale_price FROM products WHERE tenant_id=$1 AND product_id=$2 AND is_active=true LIMIT 1',
+      [user.tenantId, productId],
+    );
+    if (!result.rows[0]) throw new Error('PRODUCT_NOT_IN_TENANT');
+    return { productId: result.rows[0].product_id, salePrice: Number(result.rows[0].sale_price) };
+  }
+
+  private async findHeader(user: AuthUser, saleId: string) {
+    const createdByExpr = await this.getSaleActorExpression();
+    const result = await this.db.query(
+      `
+      SELECT s.sale_id, s.tenant_id, s.site_id, s.sale_number, s.status, s.total_amount,
+             s.paid_amount, s.change_amount, s.payment_method, s.notes, ${createdByExpr} AS created_by,
+             u.full_name AS seller_name, s.validated_by, s.validated_at, s.sold_at, s.created_at, s.updated_at
+      FROM sales s
+      LEFT JOIN users u ON u.user_id=${createdByExpr} AND u.tenant_id=s.tenant_id
+      WHERE s.tenant_id=$1 AND s.sale_id=$2 AND ($3::uuid IS NULL OR s.site_id=$3::uuid)
+      LIMIT 1
+      `,
+      [user.tenantId, saleId, user.siteId ?? null],
+    );
+    return result.rows[0] ? this.toSale(result.rows[0]) : null;
+  }
+
+  private async recalculateTotal(tenantId: string, saleId: string) {
     await this.db.query(
-      `UPDATE sales SET subtotal=COALESCE((SELECT SUM(line_total) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0),
-                        total_amount=COALESCE((SELECT SUM(line_total) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0),
-                        customer_payable_amount=CASE WHEN sale_type='INSURANCE' THEN customer_payable_amount ELSE COALESCE((SELECT SUM(line_total) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2),0) END
-       WHERE tenant_id=$1 AND sale_id=$2`,
-      [user.tenantId, saleId],
+      `
+      UPDATE sales
+      SET total_amount=COALESCE((SELECT SUM(line_total) FROM sale_items WHERE tenant_id=$1 AND sale_id=$2), 0),
+          updated_at=CURRENT_TIMESTAMP
+      WHERE tenant_id=$1 AND sale_id=$2
+      `,
+      [tenantId, saleId],
     );
   }
 
-  private async assertRelations(user: AuthUser, siteId: string, currencyId: string, customerId?: string, exchangeRate?: number) {
-    if (user.siteId && user.siteId !== siteId) throw new Error('SITE_NOT_ALLOWED');
-    const r = await this.db.query<{ sites_count: string; currencies_count: string; customers_count: string }>(
-      `SELECT
-        (SELECT COUNT(*) FROM sites WHERE tenant_id=$1 AND site_id=$2 AND is_active=true)::int AS sites_count,
-        (SELECT COUNT(*) FROM currencies WHERE currency_id=$3)::int AS currencies_count,
-        (SELECT CASE WHEN $4::uuid IS NULL THEN 1 ELSE COUNT(*) END FROM customers WHERE tenant_id=$1 AND customer_id=$4::uuid)::int AS customers_count`,
-      [user.tenantId, siteId, currencyId, customerId ?? null],
+  private async nextSaleNumber(tenantId: string) {
+    const result = await this.db.query(
+      "SELECT COUNT(*)::int + 1 AS next_number FROM sales WHERE tenant_id=$1 AND created_at::date=CURRENT_DATE",
+      [tenantId],
     );
-    if (Number(r.rows[0]?.sites_count ?? 0) !== 1) throw new Error('SITE_NOT_IN_TENANT');
-    if (Number(r.rows[0]?.currencies_count ?? 0) !== 1) throw new Error('CURRENCY_NOT_FOUND');
-    const currency = await this.db.query<{ currency_code: string }>(`SELECT currency_code FROM currencies WHERE currency_id=$1`, [currencyId]);
-    if (currency.rows[0]?.currency_code === 'CDF' && (!exchangeRate || exchangeRate <= 1)) throw new Error('EXCHANGE_RATE_REQUIRED');
-    if (Number(r.rows[0]?.customers_count ?? 0) !== 1) throw new Error('CUSTOMER_NOT_IN_TENANT');
+    return `T-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(result.rows[0].next_number).padStart(4, '0')}`;
   }
 
-  private async defaultCurrencyId() {
-    const result = await this.db.query<{ currency_id: string }>(
-      `SELECT currency_id FROM currencies WHERE currency_code='USD' OR is_default=true ORDER BY is_default DESC LIMIT 1`,
-    );
-    if (!result.rows[0]) throw new Error('CURRENCY_NOT_FOUND');
-    return result.rows[0].currency_id;
+  private assertDraft(status: string) {
+    if (status !== 'DRAFT') throw new Error('SALE_NOT_DRAFT');
   }
 
-  private async assertArticle(user: AuthUser, articleId: string) {
-    const r = await this.db.query<{ total: string }>(`SELECT COUNT(*)::int AS total FROM articles WHERE tenant_id=$1 AND article_id=$2 AND is_active=true`, [user.tenantId, articleId]);
-    if (Number(r.rows[0]?.total ?? 0) !== 1) throw new Error('ARTICLE_NOT_IN_TENANT');
+  private toSaleSummary = (row: any) => this.toSale(row);
+
+  private toSale(row: any) {
+    return {
+      saleId: row.sale_id,
+      tenantId: row.tenant_id,
+      siteId: row.site_id,
+      saleNumber: row.sale_number,
+      status: row.status,
+      totalAmount: Number(row.total_amount ?? 0),
+      paidAmount: Number(row.paid_amount ?? 0),
+      changeAmount: Number(row.change_amount ?? 0),
+      paymentMethod: row.payment_method,
+      notes: row.notes,
+      createdBy: row.created_by,
+      sellerName: row.seller_name,
+      validatedBy: row.validated_by,
+      validatedAt: row.validated_at,
+      soldAt: row.sold_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
   }
 
-  private async assertCustomer(user: AuthUser, customerId: string) {
-    const r = await this.db.query<{ total: string }>(
-      `SELECT COUNT(*)::int AS total FROM customers WHERE tenant_id=$1 AND customer_id=$2 AND is_active=true`,
-      [user.tenantId, customerId],
-    );
-    if (Number(r.rows[0]?.total ?? 0) !== 1) throw new Error('CUSTOMER_NOT_IN_TENANT');
+  private toSaleItem(row: any) {
+    return {
+      saleItemId: row.sale_item_id,
+      productId: row.product_id,
+      productName: row.product_name,
+      quantity: Number(row.quantity),
+      unitPrice: Number(row.unit_price),
+      lineTotal: Number(row.line_total),
+    };
   }
-
-  private toSale(row: SaleRow) { return { saleId: row.sale_id, tenantId: row.tenant_id, saleNumber: row.sale_number, saleDate: row.sale_date, customerId: row.customer_id, customerName: row.customer_name, organizationId: row.organization_id ?? null, organizationName: row.organization_name ?? null, membershipId: row.membership_id ?? null, planName: row.plan_name ?? null, coveragePercent: row.coverage_percent === null || row.coverage_percent === undefined ? null : Number(row.coverage_percent), siteId: row.site_id, siteName: row.site_name, currencyId: row.currency_id, currencyCode: row.currency_code, currencySymbol: row.currency_symbol, exchangeRate: Number(row.exchange_rate), subtotal: Number(row.subtotal), discountAmount: Number(row.discount_amount ?? 0), insuranceCoveredAmount: Number(row.insurance_covered_amount ?? 0), customerPayableAmount: Number(row.customer_payable_amount ?? row.total_amount), creditAmount: Number(row.credit_amount ?? 0), totalAmount: Number(row.total_amount), saleType: row.sale_type, status: row.status, createdBy: row.created_by, createdAt: row.created_at, validatedAt: row.validated_at }; }
-  private toItem(row: ItemRow) { return { saleItemId: row.sale_item_id, saleId: row.sale_id, articleId: row.article_id, articleCode: row.article_code, commercialName: row.commercial_name, lotId: row.lot_id, lotNumber: row.lot_number, expiryDate: row.expiry_date, quantity: Number(row.quantity), unitPrice: Number(row.unit_price), lineTotal: Number(row.line_total) }; }
 }

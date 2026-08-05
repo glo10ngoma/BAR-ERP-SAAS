@@ -1,78 +1,121 @@
 import { Injectable } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
 import { DatabaseService } from '../database/database.service';
+import { UpdateSettingsDto } from './dto/update-settings.dto';
 
-type ExchangeRateRow = {
-  setting_value: string;
-  updated_at: Date | null;
-  updated_by_name: string | null;
+type SettingsRow = {
+  setting_id: string;
+  tenant_id: string;
+  site_id: string | null;
+  business_name: string;
+  address: string | null;
+  phone: string | null;
+  currency: string;
+  receipt_footer: string | null;
+  tax_enabled: boolean;
+  tax_rate: string;
+  logo_url: string | null;
+  created_at: Date;
+  updated_at: Date;
 };
-
-const USD_CDF_RATE_KEY = 'USD_CDF_RATE';
-const DEFAULT_USD_CDF_RATE = 2800;
 
 @Injectable()
 export class SettingsRepository {
   constructor(private readonly db: DatabaseService) {}
 
-  async getExchangeRate(user: AuthUser) {
-    const result = await this.db.query<ExchangeRateRow>(
+  async findCurrent(user: AuthUser) {
+    const result = await this.db.query<SettingsRow>(
       `
-      SELECT ts.setting_value, ts.updated_at, u.full_name AS updated_by_name
-      FROM tenant_settings ts
-      LEFT JOIN users u ON u.user_id = ts.updated_by AND u.tenant_id = ts.tenant_id
-      WHERE ts.tenant_id = $1
-        AND ts.setting_key = $2
+      SELECT setting_id, tenant_id, site_id, business_name, address, phone, currency,
+             receipt_footer, tax_enabled, tax_rate, logo_url, created_at, updated_at
+      FROM settings
+      WHERE tenant_id = $1
+        AND site_id IS NOT DISTINCT FROM $2::uuid
       LIMIT 1
       `,
-      [user.tenantId, USD_CDF_RATE_KEY],
+      [user.tenantId, user.siteId ?? null],
     );
 
-    const row = result.rows[0];
-    return this.toExchangeRate(row);
+    if (result.rows[0]) return this.toSettings(result.rows[0]);
+    return this.createDefault(user);
   }
 
-  async updateExchangeRate(user: AuthUser, rate: number) {
-    const result = await this.db.query<ExchangeRateRow>(
+  async update(user: AuthUser, dto: UpdateSettingsDto) {
+    const current = await this.findCurrent(user);
+
+    const result = await this.db.query<SettingsRow>(
       `
-      INSERT INTO tenant_settings (tenant_id, setting_key, setting_value, updated_by, updated_at)
-      VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
-      ON CONFLICT (tenant_id, setting_key) DO UPDATE
-      SET setting_value = EXCLUDED.setting_value,
-          updated_by = EXCLUDED.updated_by,
-          updated_at = CURRENT_TIMESTAMP
-      RETURNING setting_value,
-                updated_at,
-                (SELECT full_name FROM users WHERE user_id = $4 AND tenant_id = $1) AS updated_by_name
+      INSERT INTO settings (
+        tenant_id, site_id, business_name, address, phone, currency,
+        receipt_footer, tax_enabled, tax_rate, logo_url
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      ON CONFLICT (tenant_id, site_id_key)
+      DO UPDATE SET
+        business_name = EXCLUDED.business_name,
+        address = EXCLUDED.address,
+        phone = EXCLUDED.phone,
+        currency = EXCLUDED.currency,
+        receipt_footer = EXCLUDED.receipt_footer,
+        tax_enabled = EXCLUDED.tax_enabled,
+        tax_rate = EXCLUDED.tax_rate,
+        logo_url = EXCLUDED.logo_url,
+        updated_at = CURRENT_TIMESTAMP
+      RETURNING setting_id, tenant_id, site_id, business_name, address, phone, currency,
+                receipt_footer, tax_enabled, tax_rate, logo_url, created_at, updated_at
       `,
-      [user.tenantId, USD_CDF_RATE_KEY, String(rate), user.userId],
+      [
+        user.tenantId,
+        user.siteId ?? null,
+        dto.businessName?.trim() || current.businessName,
+        dto.address === undefined ? current.address : dto.address?.trim() || null,
+        dto.phone === undefined ? current.phone : dto.phone?.trim() || null,
+        dto.currency ?? current.currency,
+        dto.receiptFooter === undefined ? current.receiptFooter : dto.receiptFooter?.trim() || null,
+        dto.taxEnabled ?? current.taxEnabled,
+        dto.taxRate ?? current.taxRate,
+        dto.logoUrl === undefined ? current.logoUrl : dto.logoUrl?.trim() || null,
+      ],
     );
 
-    await this.insertAuditLog(user, rate);
-    return this.toExchangeRate(result.rows[0]);
+    return this.toSettings(result.rows[0]);
   }
 
-  private toExchangeRate(row?: ExchangeRateRow) {
+  private async createDefault(user: AuthUser) {
+    const tenant = await this.db.query<{ tenant_name: string }>(
+      'SELECT tenant_name FROM tenants WHERE tenant_id = $1 LIMIT 1',
+      [user.tenantId],
+    );
+
+    const result = await this.db.query<SettingsRow>(
+      `
+      INSERT INTO settings (tenant_id, site_id, business_name, currency, tax_enabled, tax_rate)
+      VALUES ($1, $2, $3, 'CDF', false, 0)
+      ON CONFLICT (tenant_id, site_id_key) DO UPDATE SET updated_at = settings.updated_at
+      RETURNING setting_id, tenant_id, site_id, business_name, address, phone, currency,
+                receipt_footer, tax_enabled, tax_rate, logo_url, created_at, updated_at
+      `,
+      [user.tenantId, user.siteId ?? null, tenant.rows[0]?.tenant_name ?? 'BAR ERP SAAS'],
+    );
+
+    return this.toSettings(result.rows[0]);
+  }
+
+  private toSettings(row: SettingsRow) {
     return {
-      baseCurrency: 'USD',
-      quoteCurrency: 'CDF',
-      rate: Number(row?.setting_value ?? DEFAULT_USD_CDF_RATE),
-      updatedAt: row?.updated_at ?? null,
-      updatedBy: row?.updated_by_name ?? null,
+      settingId: row.setting_id,
+      tenantId: row.tenant_id,
+      siteId: row.site_id,
+      businessName: row.business_name,
+      address: row.address,
+      phone: row.phone,
+      currency: row.currency,
+      receiptFooter: row.receipt_footer,
+      taxEnabled: row.tax_enabled,
+      taxRate: Number(row.tax_rate),
+      logoUrl: row.logo_url,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     };
-  }
-
-  private async insertAuditLog(user: AuthUser, rate: number) {
-    try {
-      await this.db.query(
-        `
-        INSERT INTO audit_logs (tenant_id, user_id, table_name, action_type, new_value)
-        VALUES ($1, $2, 'tenant_settings', 'UPDATE', $3::jsonb)
-        `,
-        [user.tenantId, user.userId, JSON.stringify({ settingKey: USD_CDF_RATE_KEY, rate })],
-      );
-    } catch {
-      // Audit should not block a settings update if an older environment misses audit wiring.
-    }
   }
 }

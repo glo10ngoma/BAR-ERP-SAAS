@@ -1,39 +1,36 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsEmail, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 export class CreateSupplierDto {
-  @ApiProperty({ example: 'SUP-001' })
+  @ApiProperty({ example: 'Brasseries Demo' })
   @IsString()
-  supplierCode: string;
+  @MinLength(2)
+  @MaxLength(180)
+  name: string;
 
-  @ApiProperty({ example: 'Fournisseur Demo' })
-  @IsString()
-  supplierName: string;
-
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ example: '+243810000000' })
   @IsOptional()
   @IsString()
+  @MaxLength(50)
   phone?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ example: 'contact@fournisseur.local' })
   @IsOptional()
   @IsEmail()
+  @MaxLength(150)
   email?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   address?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ example: 'Jean Kabeya' })
   @IsOptional()
   @IsString()
-  rccm?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  nif?: string;
+  @MaxLength(150)
+  contactPerson?: string;
 
   @ApiPropertyOptional({ default: true })
   @IsOptional()

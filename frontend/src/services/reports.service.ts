@@ -1,33 +1,50 @@
 import { apiClient } from './apiClient';
 
-export type ReportFilters = { from?: string; to?: string; siteId?: string };
-
-export type DashboardKpis = {
-  baseCurrency: string;
-  currencyCode: string;
-  currencySymbol: string;
-  revenueToday: number;
-  revenueMonth: number;
-  totalCashSales: number;
-  totalInsuranceSales: number;
-  totalCashPayments: number;
-  openReceivables: number;
-  stockValuePurchase: number;
-  stockValueSale: number;
-  estimatedGrossMargin: number;
-  expiredLotsCount: number;
-  expiring30DaysCount: number;
-  expiring90DaysCount: number;
-  lowStockProductsCount: number;
+export type SalesReportRow = {
+  date: string | null;
+  ticketNumber: string;
+  seller: string | null;
+  totalAmount: number;
+  paymentMethod: string | null;
+  status: string;
 };
 
+export type CashReportRow = {
+  date: string;
+  openingAmount: number;
+  salesCashTotal: number;
+  expensesTotal: number;
+  expectedAmount: number;
+  countedAmount: number | null;
+  differenceAmount: number | null;
+  status: string;
+};
+
+export type StockMovementReportRow = {
+  createdAt: string;
+  productName: string;
+  movementType: string;
+  quantity: number;
+  unitCost: number;
+  referenceType: string | null;
+  notes: string | null;
+  createdByName: string | null;
+};
+
+export type MarginReportRow = {
+  productName: string;
+  quantitySold: number;
+  purchasePrice: number;
+  salePrice: number;
+  marginAmount: number;
+  totalMargin: number;
+};
+
+const params = (from: string, to: string) => ({ from: from || undefined, to: to || undefined });
+
 export const reportsService = {
-  dashboard: (filters?: ReportFilters) => apiClient.get<DashboardKpis>('/reports/dashboard', { params: filters }),
-  sales: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/sales', { params: filters }),
-  stock: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/stock', { params: filters }),
-  margins: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/margins', { params: filters }),
-  cash: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/cash', { params: filters }),
-  receivables: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/receivables', { params: filters }),
-  expiry: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/expiry', { params: filters }),
-  topProducts: (filters?: ReportFilters) => apiClient.get<Array<Record<string, unknown>>>('/reports/top-products', { params: filters }),
+  sales: (from: string, to: string) => apiClient.get<SalesReportRow[]>('/reports/sales', { params: params(from, to) }),
+  cash: (from: string, to: string) => apiClient.get<CashReportRow[]>('/reports/cash', { params: params(from, to) }),
+  stockMovements: (from: string, to: string) => apiClient.get<StockMovementReportRow[]>('/reports/stock-movements', { params: params(from, to) }),
+  margins: (from: string, to: string) => apiClient.get<MarginReportRow[]>('/reports/margins', { params: params(from, to) }),
 };

@@ -1,417 +1,741 @@
-import { Injectable } from '@nestjs/common';
+﻿import { Injectable, Logger } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
 import { DatabaseService } from '../database/database.service';
 import { AddPurchaseItemDto } from './dto/add-purchase-item.dto';
 import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { UpdatePurchaseDto } from './dto/update-purchase.dto';
 
-type PurchaseRow = {
-  purchase_id: string;
-  tenant_id: string;
-  purchase_number: string;
-  purchase_date: string;
-  supplier_id: string;
-  supplier_name: string | null;
-  site_id: string;
-  site_name: string | null;
-  currency_id: string | null;
-  currency_code: string | null;
-  currency_symbol: string | null;
-  exchange_rate: string;
-  total_amount: string;
-  status: string;
-  created_by: string | null;
-  created_at: Date;
-  validated_at: Date | null;
-};
-
-type ItemRow = {
-  purchase_item_id: string;
-  tenant_id: string;
-  purchase_id: string;
-  article_id: string;
-  article_code: string | null;
-  commercial_name: string | null;
-  lot_number: string;
-  expiry_date: string;
-  quantity: string;
-  purchase_unit_price: string;
-  selling_unit_price: string;
-  line_total: string;
+type DbClient = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number }> };
+type DatabaseError = Error & {
+  code?: string;
+  detail?: string;
+  table?: string;
+  column?: string;
+  constraint?: string;
+  schema?: string;
+  routine?: string;
+  message?: string;
+  stack?: string;
 };
 
 @Injectable()
 export class PurchasesRepository {
+  private readonly logger = new Logger(PurchasesRepository.name);
+  private readonly schemaCache = new Map<string, boolean>();
+
   constructor(private readonly db: DatabaseService) {}
 
-  async findAll(user: AuthUser, status?: string) {
-    const params: unknown[] = [user.tenantId];
-    const filters = ['p.tenant_id = $1'];
-    if (user.siteId) {
-      params.push(user.siteId);
-      filters.push(`p.site_id = $${params.length}`);
-    }
-    if (status) {
-      params.push(status);
-      filters.push(`p.status = $${params.length}`);
-    }
-    const result = await this.db.query<PurchaseRow>(
+  async findAll(user: AuthUser) {
+    const result = await this.db.query(
       `
-      SELECT p.purchase_id, p.tenant_id, p.purchase_number, p.purchase_date, p.supplier_id,
-             sup.supplier_name, p.site_id, s.site_name, p.currency_id, cur.currency_code,
-             CASE WHEN cur.currency_code='CDF' THEN 'FC' WHEN cur.currency_code='USD' THEN '$' ELSE cur.currency_code END AS currency_symbol,
-             p.exchange_rate,
-             p.total_amount, p.status, p.created_by, p.created_at, p.validated_at
+      SELECT p.purchase_id, p.tenant_id, p.site_id, p.supplier_id, s.name AS supplier_name,
+             p.reference, p.status, p.purchase_date, p.total_amount, p.notes,
+             p.created_by, p.validated_by, p.validated_at, p.created_at, p.updated_at,
+             COUNT(pi.purchase_item_id)::int AS items_count
       FROM purchases p
-      JOIN suppliers sup ON sup.supplier_id = p.supplier_id AND sup.tenant_id = p.tenant_id
-      JOIN sites s ON s.site_id = p.site_id AND s.tenant_id = p.tenant_id
-      LEFT JOIN currencies cur ON cur.currency_id = p.currency_id
-      WHERE ${filters.join(' AND ')}
+      LEFT JOIN suppliers s ON s.supplier_id = p.supplier_id AND s.tenant_id = p.tenant_id
+      LEFT JOIN purchase_items pi ON pi.purchase_id = p.purchase_id AND pi.tenant_id = p.tenant_id
+      WHERE p.tenant_id = $1 AND ($2::uuid IS NULL OR p.site_id = $2::uuid)
+      GROUP BY p.purchase_id, s.name
       ORDER BY p.created_at DESC
       `,
-      params,
+      [user.tenantId, user.siteId ?? null],
     );
-    return result.rows.map(this.toPurchase);
+    return result.rows.map(this.toPurchaseSummary);
   }
 
-  async findOne(user: AuthUser, id: string) {
-    const purchase = await this.db.query<PurchaseRow>(
+  async findOne(user: AuthUser, purchaseId: string) {
+    const purchase = await this.findHeader(user, purchaseId);
+    if (!purchase) return null;
+    const items = await this.db.query(
       `
-      SELECT p.purchase_id, p.tenant_id, p.purchase_number, p.purchase_date, p.supplier_id,
-             sup.supplier_name, p.site_id, s.site_name, p.currency_id, cur.currency_code,
-             CASE WHEN cur.currency_code='CDF' THEN 'FC' WHEN cur.currency_code='USD' THEN '$' ELSE cur.currency_code END AS currency_symbol,
-             p.exchange_rate,
-             p.total_amount, p.status, p.created_by, p.created_at, p.validated_at
-      FROM purchases p
-      JOIN suppliers sup ON sup.supplier_id = p.supplier_id AND sup.tenant_id = p.tenant_id
-      JOIN sites s ON s.site_id = p.site_id AND s.tenant_id = p.tenant_id
-      LEFT JOIN currencies cur ON cur.currency_id = p.currency_id
-      WHERE p.tenant_id = $1 AND p.purchase_id = $2
-        AND ($3::uuid IS NULL OR p.site_id = $3::uuid)
-      LIMIT 1
+      SELECT pi.purchase_item_id, pi.tenant_id, pi.purchase_id, pi.product_id, pr.name AS product_name,
+             pi.quantity, pi.unit_cost, pi.total_cost, pi.created_at
+      FROM purchase_items pi
+      JOIN products pr ON pr.product_id = pi.product_id AND pr.tenant_id = pi.tenant_id
+      WHERE pi.tenant_id = $1 AND pi.purchase_id = $2
+      ORDER BY pi.created_at ASC
       `,
-      [user.tenantId, id, user.siteId ?? null],
+      [user.tenantId, purchaseId],
     );
-    if (!purchase.rows[0]) return null;
-    const items = await this.findItems(user, id);
-    return { ...this.toPurchase(purchase.rows[0]), items };
+    return { ...purchase, items: items.rows.map(this.toPurchaseItem) };
   }
 
   async create(user: AuthUser, dto: CreatePurchaseDto) {
-    const currencyId = dto.currencyId ?? await this.defaultCurrencyId();
-    await this.assertTenantRelations(user, dto.supplierId, dto.siteId, currencyId, dto.exchangeRate);
-    const number = dto.purchaseNumber?.trim() || `PUR-${Date.now()}`;
-    const result = await this.db.query<PurchaseRow>(
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    if (dto.supplierId) await this.assertSupplier(user, dto.supplierId);
+
+    const reference = dto.reference?.trim() || `PO-${Date.now()}`;
+    const hasPurchaseNumber = await this.hasColumn('purchases', 'purchase_number');
+
+    const columns = ['tenant_id', 'site_id', 'supplier_id', 'reference', 'status', 'purchase_date', 'notes', 'created_by'];
+    const values: unknown[] = [
+      user.tenantId,
+      user.siteId,
+      dto.supplierId ?? null,
+      reference,
+      'DRAFT',
+      dto.purchaseDate ? new Date(dto.purchaseDate) : new Date(),
+      dto.notes?.trim() || null,
+      user.userId,
+    ];
+
+    if (hasPurchaseNumber) {
+      columns.push('purchase_number');
+      values.push(reference);
+    }
+
+    const result = await this.db.query(
       `
-      INSERT INTO purchases (
-        tenant_id, purchase_number, purchase_date, supplier_id, site_id, currency_id,
-        exchange_rate, created_by
-      )
-      VALUES ($1,$2,COALESCE($3::date, CURRENT_DATE),$4,$5,$6,$7,$8)
-      RETURNING purchase_id, tenant_id, purchase_number, purchase_date, supplier_id,
-                NULL::text AS supplier_name, site_id, NULL::text AS site_name, currency_id,
-                NULL::text AS currency_code, NULL::text AS currency_symbol,
-                exchange_rate, total_amount, status, created_by, created_at, validated_at
+      INSERT INTO purchases (${columns.join(', ')})
+      VALUES (${columns.map((_, index) => `$${index + 1}`).join(', ')})
+      RETURNING purchase_id
       `,
-      [
-        user.tenantId,
-        number,
-        dto.purchaseDate ?? null,
-        dto.supplierId,
-        dto.siteId,
-        currencyId,
-        dto.exchangeRate ?? 1,
-        user.userId,
-      ],
+      values,
     );
     return this.findOne(user, result.rows[0].purchase_id);
   }
 
-  async update(user: AuthUser, id: string, dto: UpdatePurchaseDto) {
-    const current = await this.findOne(user, id);
+  async update(user: AuthUser, purchaseId: string, dto: UpdatePurchaseDto) {
+    const current = await this.findHeader(user, purchaseId);
     if (!current) return null;
-    if (current.status !== 'DRAFT') throw new Error('PURCHASE_NOT_DRAFT');
-    const supplierId = dto.supplierId ?? current.supplierId;
-    const siteId = dto.siteId ?? current.siteId;
-    const currencyId = dto.currencyId ?? current.currencyId ?? undefined;
-    await this.assertTenantRelations(user, supplierId, siteId, currencyId, dto.exchangeRate ?? current.exchangeRate);
+    this.assertDraft(current.status);
+    if (dto.supplierId) await this.assertSupplier(user, dto.supplierId);
     await this.db.query(
       `
       UPDATE purchases
-      SET purchase_date=COALESCE($3::date, purchase_date), supplier_id=$4, site_id=$5,
-          currency_id=$6, exchange_rate=$7
+      SET supplier_id=$3, reference=$4, purchase_date=$5, notes=$6, updated_at=CURRENT_TIMESTAMP
       WHERE tenant_id=$1 AND purchase_id=$2
-      `,
-      [
-        user.tenantId,
-        id,
-        dto.purchaseDate ?? null,
-        supplierId,
-        siteId,
-        currencyId ?? null,
-        dto.exchangeRate ?? current.exchangeRate,
-      ],
-    );
-    return this.findOne(user, id);
-  }
-
-  async addItem(user: AuthUser, purchaseId: string, dto: AddPurchaseItemDto) {
-    const purchase = await this.findOne(user, purchaseId);
-    if (!purchase) return null;
-    if (purchase.status !== 'DRAFT') throw new Error('PURCHASE_NOT_DRAFT');
-    await this.assertArticle(user, dto.articleId);
-    const lineTotal = dto.quantity * dto.purchaseUnitPrice;
-    await this.db.query(
-      `
-      INSERT INTO purchase_items (
-        tenant_id, purchase_id, article_id, lot_number, expiry_date, quantity,
-        purchase_unit_price, selling_unit_price, line_total
-      )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
       `,
       [
         user.tenantId,
         purchaseId,
-        dto.articleId,
-        dto.lotNumber.trim(),
-        dto.expiryDate,
-        dto.quantity,
-        dto.purchaseUnitPrice,
-        dto.sellingUnitPrice,
-        lineTotal,
+        dto.supplierId === undefined ? current.supplierId : dto.supplierId,
+        dto.reference === undefined ? current.reference : dto.reference?.trim() || null,
+        dto.purchaseDate === undefined ? current.purchaseDate : dto.purchaseDate ? new Date(dto.purchaseDate) : null,
+        dto.notes === undefined ? current.notes : dto.notes?.trim() || null,
       ],
     );
-    await this.recalculateTotal(user, purchaseId);
+    return this.findOne(user, purchaseId);
+  }
+
+  async addItem(user: AuthUser, purchaseId: string, dto: AddPurchaseItemDto) {
+    const current = await this.findHeader(user, purchaseId);
+    if (!current) return null;
+    this.assertDraft(current.status);
+    await this.assertProduct(user, dto.productId);
+
+    const hasArticleId = await this.hasColumn('purchase_items', 'article_id');
+    const hasTenantId = await this.hasColumn('purchase_items', 'tenant_id');
+    const hasLotNumber = await this.hasColumn('purchase_items', 'lot_number');
+    const hasExpiryDate = await this.hasColumn('purchase_items', 'expiry_date');
+    const hasPurchaseUnitPrice = await this.hasColumn('purchase_items', 'purchase_unit_price');
+    const hasSellingUnitPrice = await this.hasColumn('purchase_items', 'selling_unit_price');
+    const hasLineTotal = await this.hasColumn('purchase_items', 'line_total');
+
+    const columns = ['purchase_id', 'product_id', 'quantity', 'unit_cost', 'total_cost'];
+    const values: unknown[] = [purchaseId, dto.productId, dto.quantity, dto.unitCost, dto.quantity * dto.unitCost];
+
+    if (hasTenantId) {
+      columns.push('tenant_id');
+      values.push(user.tenantId);
+    }
+
+    const mappedArticleId = await this.resolveArticleId(user, dto.productId);
+    if (hasArticleId && mappedArticleId) {
+      columns.push('article_id');
+      values.push(mappedArticleId);
+    }
+
+    if (hasArticleId && !mappedArticleId) {
+      const articleIdNullable = await this.isNullable('purchase_items', 'article_id');
+      if (articleIdNullable) {
+        columns.push('article_id');
+        values.push(null);
+      }
+    }
+
+    if (hasPurchaseUnitPrice) {
+      columns.push('purchase_unit_price');
+      values.push(dto.unitCost);
+    }
+
+    if (hasSellingUnitPrice) {
+      columns.push('selling_unit_price');
+      values.push(dto.unitCost);
+    }
+
+    if (hasLineTotal) {
+      columns.push('line_total');
+      values.push(dto.quantity * dto.unitCost);
+    }
+
+    if (hasLotNumber) {
+      columns.push('lot_number');
+      values.push('AUTO');
+    }
+
+    if (hasExpiryDate) {
+      columns.push('expiry_date');
+      values.push(new Date().toISOString().slice(0, 10));
+    }
+
+    await this.db.query(
+      `
+      INSERT INTO purchase_items (${columns.join(', ')})
+      VALUES (${columns.map((_, index) => `$${index + 1}`).join(', ')})
+      `,
+      values,
+    );
+    await this.recalculateTotal(user.tenantId, purchaseId);
     return this.findOne(user, purchaseId);
   }
 
   async removeItem(user: AuthUser, purchaseId: string, itemId: string) {
-    const purchase = await this.findOne(user, purchaseId);
-    if (!purchase) return null;
-    if (purchase.status !== 'DRAFT') throw new Error('PURCHASE_NOT_DRAFT');
-    await this.db.query(
-      `DELETE FROM purchase_items WHERE tenant_id=$1 AND purchase_id=$2 AND purchase_item_id=$3`,
-      [user.tenantId, purchaseId, itemId],
-    );
-    await this.recalculateTotal(user, purchaseId);
+    const current = await this.findHeader(user, purchaseId);
+    if (!current) return null;
+    this.assertDraft(current.status);
+    await this.db.query('DELETE FROM purchase_items WHERE tenant_id=$1 AND purchase_id=$2 AND purchase_item_id=$3', [
+      user.tenantId,
+      purchaseId,
+      itemId,
+    ]);
+    await this.recalculateTotal(user.tenantId, purchaseId);
     return this.findOne(user, purchaseId);
   }
 
   async validate(user: AuthUser, purchaseId: string) {
-    await this.db.transaction(async (client) => {
-      const purchaseResult = await client.query<PurchaseRow>(
-        `
-        SELECT p.purchase_id, p.tenant_id, p.purchase_number, p.purchase_date, p.supplier_id,
-               NULL::text AS supplier_name, p.site_id, NULL::text AS site_name, p.currency_id,
-               NULL::text AS currency_code, NULL::text AS currency_symbol,
-               p.exchange_rate, p.total_amount, p.status, p.created_by, p.created_at, p.validated_at
-        FROM purchases p
-        WHERE p.tenant_id=$1 AND p.purchase_id=$2
-          AND ($3::uuid IS NULL OR p.site_id=$3::uuid)
+    if (!user.siteId) throw new Error('SITE_NOT_ALLOWED');
+    const traceId = `PURCHASE-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    this.logger.log(`[${traceId}] validate start purchaseId=${purchaseId} tenantId=${user.tenantId} siteId=${user.siteId}`);
+    try {
+      await this.db.transaction(async (client) => {
+      this.logTrace(traceId, '1. lecture achat', 'select purchase header', `
+        SELECT purchase_id, status, site_id
+        FROM purchases
+        WHERE tenant_id=$1 AND purchase_id=$2 AND site_id=$3
         FOR UPDATE
-        `,
-        [user.tenantId, purchaseId, user.siteId ?? null],
-      );
-      const purchase = purchaseResult.rows[0];
+      `, [user.tenantId, purchaseId, user.siteId]);
+      const header = await this.executeValidatePurchaseQuery(client, `${traceId}::1. lecture achat`, `
+        SELECT purchase_id, status, site_id
+        FROM purchases
+        WHERE tenant_id=$1 AND purchase_id=$2 AND site_id=$3
+        FOR UPDATE
+      `, [user.tenantId, purchaseId, user.siteId]);
+      const purchase = header.rows[0];
       if (!purchase) throw new Error('PURCHASE_NOT_FOUND');
-      if (purchase.status !== 'DRAFT') throw new Error('PURCHASE_NOT_DRAFT');
+      this.assertDraft(purchase.status);
 
-      const itemResult = await client.query<ItemRow>(
-        `
-        SELECT pi.purchase_item_id, pi.tenant_id, pi.purchase_id, pi.article_id,
-               NULL::text AS article_code, NULL::text AS commercial_name, pi.lot_number,
-               pi.expiry_date, pi.quantity, pi.purchase_unit_price, pi.selling_unit_price, pi.line_total
-        FROM purchase_items pi
-        JOIN articles a ON a.article_id = pi.article_id AND a.tenant_id = pi.tenant_id
-        WHERE pi.tenant_id=$1 AND pi.purchase_id=$2
-        `,
-        [user.tenantId, purchaseId],
-      );
-      if (!itemResult.rows.length) throw new Error('PURCHASE_HAS_NO_ITEMS');
+      this.logTrace(traceId, '2. lecture lignes achat', 'select purchase items', 'SELECT purchase_item_id, product_id, quantity, unit_cost, total_cost FROM purchase_items WHERE tenant_id=$1 AND purchase_id=$2', [user.tenantId, purchaseId]);
+      const items = await this.executeValidatePurchaseQuery(client, `${traceId}::2. lecture lignes achat`, 'SELECT purchase_item_id, product_id, quantity, unit_cost, total_cost FROM purchase_items WHERE tenant_id=$1 AND purchase_id=$2', [user.tenantId, purchaseId]);
+      if (!items.rows.length) throw new Error('PURCHASE_HAS_NO_ITEMS');
 
-      for (const item of itemResult.rows) {
-        const quantity = Number(item.quantity);
-        if (quantity <= 0) throw new Error('INVALID_PURCHASE_QUANTITY');
-        if (!item.lot_number?.trim()) throw new Error('INVALID_LOT_NUMBER');
-        if (new Date(item.expiry_date) <= new Date()) throw new Error('INVALID_EXPIRY_DATE');
-
-        const lotResult = await client.query<{ lot_id: string }>(
-          `
-          INSERT INTO lots (
-            tenant_id, article_id, supplier_id, lot_number, expiry_date,
-            purchase_price, selling_price, currency_id
-          )
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-          ON CONFLICT (article_id, lot_number) DO UPDATE
-          SET purchase_price=EXCLUDED.purchase_price,
-              selling_price=EXCLUDED.selling_price,
-              currency_id=EXCLUDED.currency_id
-          RETURNING lot_id
-          `,
-          [
-            user.tenantId,
-            item.article_id,
-            purchase.supplier_id,
-            item.lot_number.trim(),
-            item.expiry_date,
-            item.purchase_unit_price,
-            item.selling_unit_price,
-            purchase.currency_id,
-          ],
-        );
-        const lotId = lotResult.rows[0].lot_id;
-
-        await client.query(
-          `
-          INSERT INTO stocks (tenant_id, site_id, lot_id, quantity_available, quantity_reserved)
-          VALUES ($1,$2,$3,$4,0)
-          ON CONFLICT (site_id, lot_id) DO UPDATE
-          SET quantity_available = stocks.quantity_available + EXCLUDED.quantity_available,
-              updated_at = CURRENT_TIMESTAMP
-          `,
-          [user.tenantId, purchase.site_id, lotId, quantity],
-        );
-
-        await client.query(
-          `
-          INSERT INTO stock_movements (
-            tenant_id, site_id, article_id, lot_id, movement_type, quantity,
-            reference_type, reference_id, notes, user_id
-          )
-          VALUES ($1,$2,$3,$4,'PURCHASE_IN',$5,'PURCHASE',$6,$7,$8)
-          `,
-          [
-            user.tenantId,
-            purchase.site_id,
-            item.article_id,
-            lotId,
-            quantity,
-            purchase.purchase_id,
-            `Validation achat ${purchase.purchase_number}`,
-            user.userId,
-          ],
-        );
+      const total = items.rows.reduce((sum, item) => sum + Number(item.total_cost), 0);
+      this.logger.log(`[${traceId}] total computed total=${total} items=${items.rows.length}`);
+      for (const item of items.rows) {
+        this.logger.log(`[${traceId}] 4. resolution produit/article/lot productId=${item.product_id}`);
+        await this.increaseStock(client, user, item.product_id, Number(item.quantity), Number(item.unit_cost), purchaseId, traceId);
       }
 
-      await client.query(
-        `UPDATE purchases SET status='VALIDATED', validated_at=CURRENT_TIMESTAMP WHERE tenant_id=$1 AND purchase_id=$2`,
-        [user.tenantId, purchaseId],
-      );
+      this.logTrace(traceId, '7. mise a jour achat en VALIDATED', 'update purchase', `
+        UPDATE purchases
+        SET status='VALIDATED', total_amount=$4, validated_by=$3, validated_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+        WHERE tenant_id=$1 AND purchase_id=$2
+      `, [user.tenantId, purchaseId, user.userId, total]);
+      await this.executeValidatePurchaseQuery(client, `${traceId}::7. mise a jour achat en VALIDATED`, `
+        UPDATE purchases
+        SET status='VALIDATED', total_amount=$4, validated_by=$3, validated_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+        WHERE tenant_id=$1 AND purchase_id=$2
+      `, [user.tenantId, purchaseId, user.userId, total]);
 
-      await client.query(
-        `
-        INSERT INTO audit_logs (tenant_id, user_id, table_name, record_id, action_type, new_value)
-        VALUES ($1,$2,'purchases',$3,'VALIDATE',$4::jsonb)
-        `,
-        [
-          user.tenantId,
-          user.userId,
-          purchaseId,
-          JSON.stringify({ status: 'VALIDATED', purchaseNumber: purchase.purchase_number }),
-        ],
-      );
+      this.logger.log(`[${traceId}] 8. audit_logs step=skip_or_handle_in_service`);
+      this.logger.log(`[${traceId}] 9. commit pending`);
     });
+    } catch (error) {
+      this.logger.error(`[${traceId}] 10. rollback`, error as Error);
+      throw error;
+    }
+    this.logger.log(`[${traceId}] validate end purchaseId=${purchaseId}`);
     return this.findOne(user, purchaseId);
   }
 
-  private async findItems(user: AuthUser, purchaseId: string) {
-    const result = await this.db.query<ItemRow>(
-      `
-      SELECT pi.purchase_item_id, pi.tenant_id, pi.purchase_id, pi.article_id,
-             a.article_code, a.commercial_name, pi.lot_number, pi.expiry_date,
-             pi.quantity, pi.purchase_unit_price, pi.selling_unit_price, pi.line_total
-      FROM purchase_items pi
-      JOIN articles a ON a.article_id = pi.article_id AND a.tenant_id = pi.tenant_id
-      WHERE pi.tenant_id=$1 AND pi.purchase_id=$2
-      ORDER BY pi.purchase_item_id
-      `,
-      [user.tenantId, purchaseId],
-    );
-    return result.rows.map(this.toItem);
-  }
-
-  private async recalculateTotal(user: AuthUser, purchaseId: string) {
+  async cancel(user: AuthUser, purchaseId: string) {
+    const current = await this.findHeader(user, purchaseId);
+    if (!current) return null;
+    this.assertDraft(current.status);
     await this.db.query(
-      `
-      UPDATE purchases
-      SET total_amount = COALESCE((SELECT SUM(line_total) FROM purchase_items WHERE tenant_id=$1 AND purchase_id=$2), 0)
-      WHERE tenant_id=$1 AND purchase_id=$2
-      `,
+      "UPDATE purchases SET status='CANCELLED', updated_at=CURRENT_TIMESTAMP WHERE tenant_id=$1 AND purchase_id=$2",
       [user.tenantId, purchaseId],
     );
+    return this.findOne(user, purchaseId);
   }
 
-  private async assertTenantRelations(user: AuthUser, supplierId: string, siteId: string, currencyId?: string, exchangeRate?: number) {
-    if (user.siteId && user.siteId !== siteId) throw new Error('SITE_NOT_ALLOWED');
-    const result = await this.db.query<{ suppliers_count: string; sites_count: string; currencies_count: string }>(
-      `
-      SELECT
-        (SELECT COUNT(*) FROM suppliers WHERE tenant_id=$1 AND supplier_id=$2 AND is_active=true)::int AS suppliers_count,
-        (SELECT COUNT(*) FROM sites WHERE tenant_id=$1 AND site_id=$3 AND is_active=true)::int AS sites_count,
-        (SELECT CASE WHEN $4::uuid IS NULL THEN 1 ELSE COUNT(*) END FROM currencies WHERE currency_id=$4::uuid)::int AS currencies_count
-      `,
-      [user.tenantId, supplierId, siteId, currencyId ?? null],
+  private async increaseStock(client: DbClient, user: AuthUser, productId: string, quantity: number, unitCost: number, purchaseId: string, traceId?: string) {
+    this.logger.log(`[${traceId || 'NO-TRACE'}] 5. detection mode stock productId=${productId}`);
+    const hasTenantSiteProductConstraint = await this.hasUniqueConstraintOnColumns(
+      client,
+      'stocks',
+      ['tenant_id', 'site_id', 'product_id'],
     );
-    if (Number(result.rows[0]?.suppliers_count ?? 0) !== 1) throw new Error('SUPPLIER_NOT_IN_TENANT');
-    if (Number(result.rows[0]?.sites_count ?? 0) !== 1) throw new Error('SITE_NOT_IN_TENANT');
-    if (Number(result.rows[0]?.currencies_count ?? 0) !== 1) throw new Error('CURRENCY_NOT_FOUND');
-    if (currencyId) {
-      const currency = await this.db.query<{ currency_code: string }>(`SELECT currency_code FROM currencies WHERE currency_id=$1`, [currencyId]);
-      if (currency.rows[0]?.currency_code === 'CDF' && (!exchangeRate || exchangeRate <= 1)) throw new Error('EXCHANGE_RATE_REQUIRED');
+    this.logger.log(`[${traceId || 'NO-TRACE'}] stock mode product=${hasTenantSiteProductConstraint}`);
+
+    if (hasTenantSiteProductConstraint) {
+      this.logTrace(traceId || 'NO-TRACE', '5. insertion/mise a jour stocks', 'insert stock',
+        `
+        INSERT INTO stocks (tenant_id, site_id, product_id, quantity, min_quantity)
+        SELECT $1, $2, $3, $4, COALESCE(p.min_stock, 0)
+        FROM products p
+        WHERE p.tenant_id=$1 AND p.product_id=$3
+        ON CONFLICT (tenant_id, site_id, product_id)
+        DO UPDATE SET quantity = stocks.quantity + EXCLUDED.quantity, updated_at=CURRENT_TIMESTAMP
+        `,
+        [user.tenantId, user.siteId, productId, quantity],
+      );
+      await this.executeValidatePurchaseQuery(
+        client,
+        `${traceId || 'NO-TRACE'}::5. insertion/mise a jour stocks`,
+        `
+        INSERT INTO stocks (tenant_id, site_id, product_id, quantity, min_quantity)
+        SELECT $1, $2, $3, $4, COALESCE(p.min_stock, 0)
+        FROM products p
+        WHERE p.tenant_id=$1 AND p.product_id=$3
+        ON CONFLICT (tenant_id, site_id, product_id)
+        DO UPDATE SET quantity = stocks.quantity + EXCLUDED.quantity, updated_at=CURRENT_TIMESTAMP
+        `,
+        [user.tenantId, user.siteId, productId, quantity],
+      );
+      await this.recordPurchaseStockMovement(client, user, productId, purchaseId, quantity, unitCost, traceId);
+      return;
+    }
+
+    const hasStocksLotColumn = await this.hasColumn('stocks', 'lot_id');
+    if (!hasStocksLotColumn) {
+      const updated = await this.executeValidatePurchaseQuery(
+        client,
+        `${traceId || 'NO-TRACE'}::5. insertion/mise a jour stocks`,
+        `
+        UPDATE stocks
+        SET quantity = quantity + $4,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE tenant_id=$1 AND site_id=$2 AND product_id=$3
+        `,
+        [user.tenantId, user.siteId, productId, quantity],
+      );
+      if (!updated.rowCount) {
+        await this.executeValidatePurchaseQuery(
+          client,
+          `${traceId || 'NO-TRACE'}::5. insertion/mise a jour stocks`,
+          `
+          INSERT INTO stocks (tenant_id, site_id, product_id, quantity, min_quantity)
+          SELECT $1, $2, $3, $4, COALESCE(p.min_stock, 0)
+          FROM products p
+          WHERE p.tenant_id=$1 AND p.product_id=$3
+          `,
+          [user.tenantId, user.siteId, productId, quantity],
+        );
+      }
+      await this.recordPurchaseStockMovement(client, user, productId, purchaseId, quantity, unitCost, traceId);
+      return;
+    }
+
+    const hasSiteLotConstraint = await this.hasUniqueConstraintOnColumns(client, 'stocks', ['site_id', 'lot_id']);
+    const hasTenantSiteLotConstraint = await this.hasUniqueConstraintOnColumns(client, 'stocks', ['tenant_id', 'site_id', 'lot_id']);
+    const lotConflictTarget = hasTenantSiteLotConstraint ? '(tenant_id, site_id, lot_id)' : '(site_id, lot_id)';
+    if (!hasSiteLotConstraint && !hasTenantSiteLotConstraint) {
+      const updated = await this.executeValidatePurchaseQuery(
+        client,
+        `${traceId || 'NO-TRACE'}::5. insertion/mise a jour stocks`,
+        `
+        UPDATE stocks
+        SET quantity = quantity + $4,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE tenant_id=$1
+          AND site_id=$2
+          AND lot_id = (
+            SELECT lot_id
+            FROM lots
+            WHERE article_id = $3
+            ORDER BY created_at ASC
+            LIMIT 1
+          )
+        `,
+        [user.tenantId, user.siteId, productId, quantity],
+      );
+      if (!updated.rowCount) {
+        const lotId = await this.ensureLegacyStockLot(client, user.tenantId, productId);
+        if (!lotId) {
+          throw new Error('STOCK_LOT_NOT_FOUND');
+        }
+        await this.executeValidatePurchaseQuery(
+          client,
+          `${traceId || 'NO-TRACE'}::5. insertion/mise a jour stocks`,
+          `
+          INSERT INTO stocks (tenant_id, site_id, lot_id, product_id, quantity, min_quantity)
+          SELECT $1, $2, $3, $4, $5, COALESCE(p.min_stock, 0)
+          FROM products p
+          WHERE p.tenant_id=$1 AND p.product_id=$4
+          `,
+          [user.tenantId, user.siteId, lotId, productId, quantity],
+        );
+      }
+      await this.recordPurchaseStockMovement(client, user, productId, purchaseId, quantity, unitCost, traceId);
+      return;
+    }
+
+    const lotId = await this.ensureLegacyStockLot(client, user.tenantId, productId);
+    if (!lotId) {
+      throw new Error('STOCK_LOT_NOT_FOUND');
+    }
+
+    await this.executeValidatePurchaseQuery(
+      client,
+      `${traceId || 'NO-TRACE'}::5. insertion/mise a jour stocks`,
+      `
+      INSERT INTO stocks (tenant_id, site_id, lot_id, product_id, quantity, min_quantity)
+      SELECT $1, $2, $3, $4, $5, COALESCE(p.min_stock, 0)
+      FROM products p
+      WHERE p.tenant_id=$1 AND p.product_id=$4
+      ON CONFLICT ${lotConflictTarget}
+      DO UPDATE SET
+        quantity = stocks.quantity + EXCLUDED.quantity,
+        updated_at = CURRENT_TIMESTAMP
+      `,
+      [user.tenantId, user.siteId, lotId, productId, quantity],
+    );
+    await this.recordPurchaseStockMovement(client, user, productId, purchaseId, quantity, unitCost, traceId);
+  }
+
+  private async executeValidatePurchaseQuery(
+    client: DbClient,
+    step: string,
+    query: string,
+    params: unknown[],
+  ): Promise<{ rows: any[]; rowCount?: number }> {
+    try {
+      return await client.query(query, params);
+    } catch (error) {
+      this.logPostgresValidationError(step, query, params, error);
+      throw error;
     }
   }
 
-  private async defaultCurrencyId() {
-    const result = await this.db.query<{ currency_id: string }>(
-      `SELECT currency_id FROM currencies WHERE currency_code='USD' OR is_default=true ORDER BY is_default DESC LIMIT 1`,
-    );
-    if (!result.rows[0]) throw new Error('CURRENCY_NOT_FOUND');
-    return result.rows[0].currency_id;
+  private logPostgresValidationError(step: string, query: string, params: unknown[], error: unknown) {
+    const dbError = error as DatabaseError;
+    this.logger.error(`====== PURCHASE VALIDATION ERROR ====== step=${step}`);
+    this.logger.error(dbError);
+    if (dbError instanceof Error) {
+      this.logger.error(dbError.message);
+      this.logger.error(dbError.stack || 'N/A');
+    }
+    this.logger.error(`PG CODE: ${dbError.code || 'N/A'}`);
+    this.logger.error(`PG DETAIL: ${dbError.detail || 'N/A'}`);
+    this.logger.error(`PG TABLE: ${dbError.table || 'N/A'}`);
+    this.logger.error(`PG COLUMN: ${dbError.column || 'N/A'}`);
+    this.logger.error(`PG CONSTRAINT: ${dbError.constraint || 'N/A'}`);
+    this.logger.error(`PURCHASE_VALIDATE_QUERY ${query.trim()}`);
+    this.logger.error(`PURCHASE_VALIDATE_PARAMS ${JSON.stringify(params)}`);
+    if (dbError.stack) {
+      this.logger.error(`PURCHASE_VALIDATE_STACK ${dbError.stack}`);
+    }
   }
 
-  private async assertArticle(user: AuthUser, articleId: string) {
-    const result = await this.db.query<{ total: string }>(
-      `SELECT COUNT(*)::int AS total FROM articles WHERE tenant_id=$1 AND article_id=$2 AND is_active=true`,
-      [user.tenantId, articleId],
-    );
-    if (Number(result.rows[0]?.total ?? 0) !== 1) throw new Error('ARTICLE_NOT_IN_TENANT');
+  private logTrace(traceId: string, step: string, label: string, query: string, params: unknown[]) {
+    this.logger.log(`[${traceId}] ${step} label=${label}`);
+    this.logger.log(`[${traceId}] SQL ${query.trim()}`);
+    this.logger.log(`[${traceId}] PARAMS ${this.maskParams(params)}`);
   }
 
-  private toPurchase(row: PurchaseRow) {
+  private maskParams(params: unknown[]) {
+    return JSON.stringify(
+      params.map((value) => {
+        if (typeof value === 'string' && value.length > 24) {
+          return `${value.slice(0, 8)}***${value.slice(-4)}`;
+        }
+        return value;
+      }),
+    );
+  }
+
+  private async recordPurchaseStockMovement(
+    client: DbClient,
+    user: AuthUser,
+    productId: string,
+    purchaseId: string,
+    quantity: number,
+    unitCost: number,
+    traceId?: string,
+  ) {
+    const columns = ['tenant_id', 'site_id', 'movement_type', 'quantity', 'unit_cost', 'reference_type', 'reference_id', 'notes', 'created_by'];
+    const values: unknown[] = [user.tenantId, user.siteId, 'PURCHASE_IN', quantity, unitCost, 'PURCHASE', purchaseId, 'Validation achat', user.userId];
+
+    if (await this.hasColumn('stock_movements', 'product_id')) {
+      columns.push('product_id');
+      values.push(productId);
+    }
+
+    if (await this.hasColumn('stock_movements', 'article_id')) {
+      const article = await this.resolveArticleId(user, productId);
+      columns.push('article_id');
+      values.push(article ?? null);
+    }
+
+    if (await this.hasColumn('stock_movements', 'lot_id')) {
+      const lot = await this.ensureLegacyStockLot(client, user.tenantId, productId);
+      columns.push('lot_id');
+      values.push(lot ?? null);
+    }
+
+    this.logTrace(traceId || 'NO-TRACE', '6. insertion stock_movements', 'insert stock_movements', `
+      INSERT INTO stock_movements (${columns.join(', ')})
+      VALUES (${columns.map((_, index) => `$${index + 1}`).join(', ')})
+      `, values);
+    await this.executeValidatePurchaseQuery(
+      client,
+      `${traceId || 'NO-TRACE'}::6. insertion stock_movements`,
+      `
+      INSERT INTO stock_movements (${columns.join(', ')})
+      VALUES (${columns.map((_, index) => `$${index + 1}`).join(', ')})
+      `,
+      values,
+    );
+  }
+
+  private async recalculateTotal(tenantId: string, purchaseId: string) {
+    await this.db.query(
+      `
+      UPDATE purchases p
+      SET total_amount = COALESCE((SELECT SUM(total_cost) FROM purchase_items WHERE tenant_id=$1 AND purchase_id=$2), 0),
+          updated_at = CURRENT_TIMESTAMP
+      WHERE p.tenant_id=$1 AND p.purchase_id=$2
+      `,
+      [tenantId, purchaseId],
+    );
+  }
+
+  private async findHeader(user: AuthUser, purchaseId: string) {
+    const result = await this.db.query(
+      `
+      SELECT p.purchase_id, p.tenant_id, p.site_id, p.supplier_id, s.name AS supplier_name,
+             p.reference, p.status, p.purchase_date, p.total_amount, p.notes,
+             p.created_by, p.validated_by, p.validated_at, p.created_at, p.updated_at
+      FROM purchases p
+      LEFT JOIN suppliers s ON s.supplier_id = p.supplier_id AND s.tenant_id = p.tenant_id
+      WHERE p.tenant_id=$1 AND p.purchase_id=$2 AND ($3::uuid IS NULL OR p.site_id=$3::uuid)
+      LIMIT 1
+      `,
+      [user.tenantId, purchaseId, user.siteId ?? null],
+    );
+    return result.rows[0] ? this.toPurchase(result.rows[0]) : null;
+  }
+
+  private async assertSupplier(user: AuthUser, supplierId: string) {
+    const result = await this.db.query('SELECT 1 FROM suppliers WHERE tenant_id=$1 AND supplier_id=$2 AND is_active=true', [user.tenantId, supplierId]);
+    if (!result.rows[0]) throw new Error('SUPPLIER_NOT_IN_TENANT');
+  }
+
+  private async assertProduct(user: AuthUser, productId: string) {
+    const result = await this.db.query('SELECT 1 FROM products WHERE tenant_id=$1 AND product_id=$2 AND is_active=true', [user.tenantId, productId]);
+    if (!result.rows[0]) throw new Error('PRODUCT_NOT_IN_TENANT');
+  }
+
+  private assertDraft(status: string) {
+    if (status !== 'DRAFT') throw new Error('PURCHASE_NOT_DRAFT');
+  }
+
+  private async hasColumn(tableName: string, columnName: string) {
+    const key = `${tableName}.${columnName}`;
+    if (this.schemaCache.has(key)) {
+      return this.schemaCache.get(key) ?? false;
+    }
+
+    const result = await this.db.query(
+      `
+      SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = $1
+          AND column_name = $2
+      ) AS exists
+      `,
+      [tableName, columnName],
+    );
+
+    const exists = Boolean(result.rows[0]?.exists);
+    this.schemaCache.set(key, exists);
+    return exists;
+  }
+
+  private async resolveArticleId(user: AuthUser, productId: string) {
+    if (!(await this.hasColumn('articles', 'tenant_id') && await this.hasColumn('articles', 'article_id')) ) {
+      return null;
+    }
+
+    const directMatch = await this.db.query('SELECT article_id FROM articles WHERE tenant_id=$1 AND article_id=$2 LIMIT 1', [user.tenantId, productId]);
+    if (directMatch.rows[0]?.article_id) {
+      return directMatch.rows[0].article_id as string;
+    }
+
+    if (!(await this.hasColumn('articles', 'tenant_id') && await this.hasColumn('articles', 'barcode') && await this.hasColumn('articles', 'commercial_name'))) {
+      return null;
+    }
+
+    const product = await this.db.query(
+      'SELECT name, barcode FROM products WHERE tenant_id=$1 AND product_id=$2',
+      [user.tenantId, productId],
+    );
+    if (!product.rows[0]) return null;
+
+    const productName = product.rows[0].name as string;
+    const productBarcode = product.rows[0].barcode as string | null;
+
+    if (productBarcode) {
+      const byBarcode = await this.db.query(
+        'SELECT article_id FROM articles WHERE tenant_id=$1 AND barcode=$2 LIMIT 1',
+        [user.tenantId, productBarcode],
+      );
+      if (byBarcode.rows[0]?.article_id) {
+        return byBarcode.rows[0].article_id as string;
+      }
+    }
+
+    const byName = await this.db.query(
+      'SELECT article_id FROM articles WHERE tenant_id=$1 AND lower(commercial_name)=lower($2) LIMIT 1',
+      [user.tenantId, productName],
+    );
+    return byName.rows[0]?.article_id ?? null;
+  }
+
+  private async isNullable(tableName: string, columnName: string) {
+    const key = `${tableName}.${columnName}.nullable`;
+    const result = await this.db.query(
+      `
+      SELECT is_nullable
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = $1
+        AND column_name = $2
+      LIMIT 1
+      `,
+      [tableName, columnName],
+    );
+    return (result.rows[0]?.is_nullable ?? 'NO') === 'YES';
+  }
+
+  private async ensureLegacyStockLot(client: DbClient, tenantId: string, productId: string): Promise<string | null> {
+    const product = await client.query(
+      `SELECT purchase_price, sale_price FROM products WHERE tenant_id=$1 AND product_id=$2 LIMIT 1`,
+      [tenantId, productId],
+    );
+    if (!product.rows[0]) return null;
+
+    const price = product.rows[0];
+    const articleContext = await client.query(
+      `SELECT COALESCE(
+         (SELECT article_id FROM articles WHERE article_id=$2 LIMIT 1),
+         (SELECT article_id FROM articles WHERE tenant_id=$1 ORDER BY created_at ASC LIMIT 1),
+         (SELECT article_id FROM articles ORDER BY created_at ASC LIMIT 1)
+       ) AS article_id`,
+      [tenantId, productId],
+    );
+    const articleId = articleContext.rows[0]?.article_id;
+    if (!articleId) return null;
+
+    const lotNumber = `DEFAULT-${productId}`;
+    const existingLot = await client.query(
+      `SELECT lot_id FROM lots WHERE article_id=$1 AND lot_number=$2 ORDER BY created_at ASC LIMIT 1`,
+      [articleId, lotNumber],
+    );
+    if (existingLot.rows[0]?.lot_id) {
+      return existingLot.rows[0].lot_id;
+    }
+
+    await client.query(
+      `INSERT INTO lots (
+        article_id,
+        lot_number,
+        tenant_id,
+        expiry_date,
+        is_blocked,
+        purchase_price,
+        selling_price,
+        created_at
+      )
+      VALUES ($1, $2, $3, CURRENT_DATE + INTERVAL '1 year', false, $4, $5, NOW())
+      ON CONFLICT (article_id, lot_number) DO NOTHING`,
+      [articleId, lotNumber, tenantId, Number(price.purchase_price ?? 0), Number(price.sale_price ?? price.purchase_price ?? 0)],
+    );
+
+    const createdLot = await client.query(
+      `SELECT lot_id FROM lots WHERE article_id=$1 AND lot_number=$2 ORDER BY created_at ASC LIMIT 1`,
+      [articleId, lotNumber],
+    );
+    return createdLot.rows[0]?.lot_id ?? null;
+  }
+
+  private async hasUniqueConstraintOnColumns(client: DbClient, tableName: string, columns: string[]) {
+    const result = await client.query(
+      `
+      SELECT EXISTS (
+        SELECT 1
+        FROM pg_class t
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_index i ON i.indrelid = t.oid
+        LEFT JOIN LATERAL (
+          SELECT array_agg(a.attname::text ORDER BY ck.ord) AS columns
+          FROM unnest(i.indkey) WITH ORDINALITY AS ck(attnum, ord)
+          JOIN pg_attribute a
+            ON a.attrelid = t.oid
+           AND a.attnum = ck.attnum
+          WHERE ck.attnum > 0
+            AND a.attname IS NOT NULL
+        ) AS index_columns ON TRUE
+        WHERE n.nspname = 'public'
+          AND t.relname = $1
+          AND i.indisunique
+          AND index_columns.columns = $2::text[]
+      ) AS exists
+      `,
+      [tableName, columns],
+    );
+    return Boolean(result.rows[0]?.exists);
+  }
+
+  private toPurchaseSummary = (row: any) => ({ ...this.toPurchase(row), itemsCount: Number(row.items_count ?? 0) });
+
+  private toPurchase(row: any) {
     return {
       purchaseId: row.purchase_id,
       tenantId: row.tenant_id,
-      purchaseNumber: row.purchase_number,
-      purchaseDate: row.purchase_date,
+      siteId: row.site_id,
       supplierId: row.supplier_id,
       supplierName: row.supplier_name,
-      siteId: row.site_id,
-      siteName: row.site_name,
-      currencyId: row.currency_id,
-      currencyCode: row.currency_code,
-      currencySymbol: row.currency_symbol,
-      exchangeRate: Number(row.exchange_rate),
-      totalAmount: Number(row.total_amount),
+      reference: row.reference,
       status: row.status,
+      purchaseDate: row.purchase_date,
+      totalAmount: Number(row.total_amount ?? 0),
+      notes: row.notes,
       createdBy: row.created_by,
-      createdAt: row.created_at,
+      validatedBy: row.validated_by,
       validatedAt: row.validated_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     };
   }
 
-  private toItem(row: ItemRow) {
+  private toPurchaseItem(row: any) {
     return {
       purchaseItemId: row.purchase_item_id,
+      tenantId: row.tenant_id,
       purchaseId: row.purchase_id,
-      articleId: row.article_id,
-      articleCode: row.article_code,
-      commercialName: row.commercial_name,
-      lotNumber: row.lot_number,
-      expiryDate: row.expiry_date,
+      productId: row.product_id,
+      productName: row.product_name,
       quantity: Number(row.quantity),
-      purchaseUnitPrice: Number(row.purchase_unit_price),
-      sellingUnitPrice: Number(row.selling_unit_price),
-      lineTotal: Number(row.line_total),
+      unitCost: Number(row.unit_cost),
+      totalCost: Number(row.total_cost),
+      createdAt: row.created_at,
     };
   }
 }
+
+

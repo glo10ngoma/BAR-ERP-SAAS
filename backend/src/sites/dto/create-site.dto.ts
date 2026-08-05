@@ -6,12 +6,12 @@ export class CreateSiteDto {
   @IsString()
   siteCode: string;
 
-  @ApiProperty({ example: 'Pharmacie Kinshasa Centre' })
+  @ApiProperty({ example: 'Bar Principal' })
   @IsString()
   siteName: string;
 
-  @ApiProperty({ enum: ['PHARMACY', 'WAREHOUSE', 'OFFICE', 'OTHER'] })
-  @IsIn(['PHARMACY', 'WAREHOUSE', 'OFFICE', 'OTHER'])
+  @ApiProperty({ enum: ['BAR', 'STORAGE', 'OFFICE', 'OTHER'] })
+  @IsIn(['BAR', 'STORAGE', 'OFFICE', 'OTHER'])
   siteType: string;
 
   @ApiPropertyOptional()

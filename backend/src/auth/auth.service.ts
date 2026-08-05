@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import { BadRequestException, HttpException, HttpStatus, Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
@@ -17,41 +19,90 @@ export class AuthService {
     private readonly jwtService: JwtService,
   ) {}
 
+  private getAuthLogPath() {
+    return join(process.cwd(), 'logs', 'auth-login-error.log');
+  }
+
+  private writeAuthLog(entry: Record<string, unknown>) {
+    const logPath = this.getAuthLogPath();
+    const logDir = dirname(logPath);
+    if (!existsSync(logDir)) mkdirSync(logDir, { recursive: true });
+    writeFileSync(logPath, `${JSON.stringify(entry, null, 2)}\n`, 'utf8');
+  }
+
+  private logAuthError(step: string, error: any, sql?: string, params?: unknown[]) {
+    const entry = {
+      timestamp: new Date().toISOString(),
+      step,
+      sqlstate: error?.code ?? null,
+      message: error?.message ?? String(error),
+      detail: error?.detail ?? null,
+      table: error?.table ?? null,
+      column: error?.column ?? null,
+      constraint: error?.constraint ?? null,
+      sql: sql ?? null,
+      params: params?.map((value) => (typeof value === 'string' && value.includes('@') ? '***' : value ?? null)) ?? null,
+      stack: error instanceof Error ? error.stack : null,
+    };
+    console.error('====== AUTH LOGIN ERROR ======');
+    console.error(JSON.stringify(entry, null, 2));
+    this.writeAuthLog(entry);
+  }
+
   async login(dto: LoginDto) {
     const loginKey = dto.email.trim().toLowerCase();
-    this.assertLoginAllowed(loginKey);
+    try {
+      this.assertLoginAllowed(loginKey);
 
-    const user = await this.repository.findActiveUserByEmail(dto.email);
+      const user = await this.repository.findActiveUserByEmail(dto.email);
+      if (!user) {
+        this.recordFailedLogin(loginKey);
+        throw new UnauthorizedException('INVALID_CREDENTIALS');
+      }
 
-    if (!user) {
-      this.recordFailedLogin(loginKey);
-      throw new UnauthorizedException('INVALID_CREDENTIALS');
+      let passwordOk = false;
+      try {
+        passwordOk = await bcrypt.compare(dto.password, user.passwordHash);
+      } catch (error) {
+        this.logAuthError('bcrypt.compare', error, 'bcrypt.compare(password, passwordHash)', ['<password>', '<passwordHash>']);
+        throw error;
+      }
+
+      if (!passwordOk) {
+        this.recordFailedLogin(loginKey);
+        throw new UnauthorizedException('INVALID_CREDENTIALS');
+      }
+
+      this.loginAttempts.delete(loginKey);
+
+      const profile: AuthUser = {
+        userId: user.userId,
+        email: user.email,
+        fullName: user.fullName,
+        tenantId: user.tenantId,
+        siteId: user.siteId,
+        role: user.role,
+        permissions: user.permissions,
+      };
+
+      let accessToken: string;
+      try {
+        accessToken = await this.jwtService.signAsync(profile);
+      } catch (error) {
+        this.logAuthError('jwt.signAsync', error, 'JWT signAsync(profile)', ['<profile>']);
+        throw error;
+      }
+
+      return {
+        accessToken,
+        user: this.toProfile(profile),
+      };
+    } catch (error) {
+      if (!(error instanceof UnauthorizedException) && !(error instanceof HttpException)) {
+        this.logAuthError('login', error, 'AUTH LOGIN FLOW', ['<email>']);
+      }
+      throw error;
     }
-
-    const passwordOk = await bcrypt.compare(dto.password, user.passwordHash);
-    if (!passwordOk) {
-      this.recordFailedLogin(loginKey);
-      throw new UnauthorizedException('INVALID_CREDENTIALS');
-    }
-
-    this.loginAttempts.delete(loginKey);
-
-    const profile: AuthUser = {
-      userId: user.userId,
-      email: user.email,
-      fullName: user.fullName,
-      tenantId: user.tenantId,
-      siteId: user.siteId,
-      role: user.role,
-      permissions: user.permissions,
-    };
-
-    const accessToken = await this.jwtService.signAsync(profile);
-
-    return {
-      accessToken,
-      user: this.toProfile(profile),
-    };
   }
 
   async me(user: AuthUser) {

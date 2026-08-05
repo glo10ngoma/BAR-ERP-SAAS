@@ -1,9 +1,8 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Modal } from '../../components/Modal';
 import { SearchBox } from '../../components/SearchBox';
 import { filterRows } from '../../lib/search';
-import { codeGeneratorService } from '../../services/codeGenerator.service';
 import { rolesService } from '../../services/roles.service';
 import { sitesService } from '../../services/sites.service';
 import { usersService } from '../../services/users.service';
@@ -34,7 +33,6 @@ export function UsersPage() {
     queryKey: ['sites'],
     queryFn: async () => (await sitesService.getAll()).data,
   });
-  const nextCode = useQuery({ queryKey: ['next-code', 'users', modalOpen], enabled: modalOpen, queryFn: async () => (await codeGeneratorService.next('users')).data.code });
   const create = useMutation({
     mutationFn: usersService.create,
     onSuccess: () => {
@@ -46,10 +44,6 @@ export function UsersPage() {
       queryClient.invalidateQueries({ queryKey: ['users'] });
     },
   });
-
-  useEffect(() => {
-    if (modalOpen && !username && nextCode.data) setUsername(nextCode.data.toLowerCase());
-  }, [modalOpen, nextCode.data, username]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

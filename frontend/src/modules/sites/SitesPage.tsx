@@ -1,9 +1,8 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Modal } from '../../components/Modal';
 import { SearchBox } from '../../components/SearchBox';
 import { filterRows } from '../../lib/search';
-import { codeGeneratorService } from '../../services/codeGenerator.service';
 import { sitesService } from '../../services/sites.service';
 import { AdminExportActions, AdminSummary } from '../administration/admin-ui';
 
@@ -13,12 +12,11 @@ export function SitesPage() {
   const [search, setSearch] = useState('');
   const [siteCode, setSiteCode] = useState('');
   const [siteName, setSiteName] = useState('');
-  const [siteType, setSiteType] = useState('PHARMACY');
+  const [siteType, setSiteType] = useState('BAR');
   const { data, isLoading } = useQuery({
     queryKey: ['sites'],
     queryFn: async () => (await sitesService.getAll()).data,
   });
-  const nextCode = useQuery({ queryKey: ['next-code', 'sites', modalOpen], enabled: modalOpen, queryFn: async () => (await codeGeneratorService.next('sites')).data.code });
   const create = useMutation({
     mutationFn: sitesService.create,
     onSuccess: () => {
@@ -33,9 +31,6 @@ export function SitesPage() {
     event.preventDefault();
     create.mutate({ siteCode, siteName, siteType });
   }
-  useEffect(() => {
-    if (modalOpen && !siteCode && nextCode.data) setSiteCode(nextCode.data);
-  }, [modalOpen, nextCode.data, siteCode]);
   const rows = filterRows(data ?? [], search, (site) => [site.siteCode, site.siteName, site.siteType]);
   const exportRows = useMemo(() => [['Code', 'Nom', 'Type', 'Adresse', 'Telephone', 'Actif'], ...rows.map((site) => [site.siteCode, site.siteName, site.siteType, site.address ?? '-', site.phone ?? '-', site.isActive ? 'Oui' : 'Non'])], [rows]);
 
@@ -48,8 +43,8 @@ export function SitesPage() {
         <input className="input" placeholder="Code" value={siteCode} onChange={(e) => setSiteCode(e.target.value)} required />
         <input className="input" placeholder="Nom" value={siteName} onChange={(e) => setSiteName(e.target.value)} required />
         <select className="input" value={siteType} onChange={(e) => setSiteType(e.target.value)}>
-          <option value="PHARMACY">PHARMACY</option>
-          <option value="WAREHOUSE">WAREHOUSE</option>
+          <option value="BAR">BAR</option>
+          <option value="STORAGE">STORAGE</option>
           <option value="OFFICE">OFFICE</option>
           <option value="OTHER">OTHER</option>
         </select>

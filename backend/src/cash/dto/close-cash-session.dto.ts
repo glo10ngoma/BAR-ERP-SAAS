@@ -1,14 +1,17 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsNumber, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 
 export class CloseCashSessionDto {
-  @ApiProperty()
+  @ApiProperty({ example: 18500 })
+  @Type(() => Number)
   @IsNumber()
   @Min(0)
-  countedClosingBalance: number;
+  countedAmount: number;
 
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   notes?: string;
 }

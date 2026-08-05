@@ -1,7 +1,7 @@
 {
-  "name": "pharma-erp-frontend",
+  "name": "bar-erp-saas-frontend",
   "version": "0.1.0",
-  "description": "Frontend React ERP Pharmaceutique SaaS V2",
+  "description": "Frontend React BAR ERP SAAS",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",

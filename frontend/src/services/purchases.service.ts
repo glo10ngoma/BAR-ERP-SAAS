@@ -1,13 +1,40 @@
 import { apiClient } from './apiClient';
 
-export type PurchaseItem = { purchaseItemId: string; articleId: string; articleCode: string | null; commercialName: string | null; lotNumber: string; expiryDate: string; quantity: number; purchaseUnitPrice: number; sellingUnitPrice: number; lineTotal: number };
-export type Purchase = { purchaseId: string; purchaseNumber: string; purchaseDate: string; supplierId: string; supplierName: string | null; siteId: string; siteName: string | null; currencyId: string | null; currencyCode?: string | null; currencySymbol?: string | null; exchangeRate: number; totalAmount: number; status: string; items?: PurchaseItem[] };
+export type PurchaseItem = {
+  purchaseItemId: string;
+  productId: string;
+  productName: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
+};
+
+export type Purchase = {
+  purchaseId: string;
+  supplierId: string | null;
+  supplierName: string | null;
+  reference: string | null;
+  status: 'DRAFT' | 'VALIDATED' | 'CANCELLED';
+  purchaseDate: string | null;
+  totalAmount: number;
+  notes: string | null;
+  itemsCount?: number;
+  items?: PurchaseItem[];
+  createdAt: string;
+  validatedAt: string | null;
+};
 
 export const purchasesService = {
-  getAll: (status?: string) => apiClient.get<Purchase[]>('/purchases', { params: { status: status || undefined } }),
-  getById: (id: string) => apiClient.get<Purchase>(`/purchases/${id}`),
-  create: (payload: Record<string, unknown>) => apiClient.post<Purchase>('/purchases', payload),
-  addItem: (purchaseId: string, payload: Record<string, unknown>) => apiClient.post<Purchase>(`/purchases/${purchaseId}/items`, payload),
-  removeItem: (purchaseId: string, itemId: string) => apiClient.delete<Purchase>(`/purchases/${purchaseId}/items/${itemId}`),
+  getAll: () => apiClient.get<Purchase[]>('/purchases'),
+  getOne: (purchaseId: string) => apiClient.get<Purchase>(`/purchases/${purchaseId}`),
+  create: (payload: { supplierId?: string; reference?: string; purchaseDate?: string; notes?: string }) =>
+    apiClient.post<Purchase>('/purchases', payload),
+  update: (purchaseId: string, payload: { supplierId?: string; reference?: string; purchaseDate?: string; notes?: string }) =>
+    apiClient.patch<Purchase>(`/purchases/${purchaseId}`, payload),
+  addItem: (purchaseId: string, payload: { productId: string; quantity: number; unitCost: number }) =>
+    apiClient.post<Purchase>(`/purchases/${purchaseId}/items`, payload),
+  removeItem: (purchaseId: string, itemId: string) =>
+    apiClient.delete<Purchase>(`/purchases/${purchaseId}/items/${itemId}`),
   validate: (purchaseId: string) => apiClient.post<Purchase>(`/purchases/${purchaseId}/validate`),
+  cancel: (purchaseId: string) => apiClient.post<Purchase>(`/purchases/${purchaseId}/cancel`),
 };

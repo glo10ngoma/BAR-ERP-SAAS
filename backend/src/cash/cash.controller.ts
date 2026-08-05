@@ -1,12 +1,12 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import { AuthUser } from '../common/types/auth-user';
+import { CashService } from './cash.service';
 import { CloseCashSessionDto } from './dto/close-cash-session.dto';
 import { CreateCashExpenseDto } from './dto/create-cash-expense.dto';
 import { OpenCashSessionDto } from './dto/open-cash-session.dto';
-import { CashService } from './cash.service';
 
 @ApiTags('cash')
 @ApiBearerAuth()
@@ -14,45 +14,45 @@ import { CashService } from './cash.service';
 export class CashController {
   constructor(private readonly service: CashService) {}
 
+  @Get('current-session')
+  @RequirePermission('cash.read')
+  @ApiOperation({ summary: 'Session caisse ouverte pour utilisateur/site courant' })
+  currentSession(@CurrentUser() user: AuthUser) {
+    return this.service.currentSession(user);
+  }
+
+  @Post('open')
+  @RequirePermission('cash.open')
+  @ApiOperation({ summary: 'Ouvrir une session de caisse' })
+  open(@CurrentUser() user: AuthUser, @Body() dto: OpenCashSessionDto) {
+    return this.service.open(user, dto);
+  }
+
+  @Post('close')
+  @RequirePermission('cash.close')
+  @ApiOperation({ summary: 'Fermer la session de caisse ouverte' })
+  close(@CurrentUser() user: AuthUser, @Body() dto: CloseCashSessionDto) {
+    return this.service.close(user, dto);
+  }
+
   @Get('sessions')
-  @RequirePermission('cash_registers.read')
-  @ApiOperation({ summary: 'Liste des sessions caisse' })
-  findSessions(@CurrentUser() user: AuthUser) {
-    return this.service.findSessions(user);
-  }
-
-  @Post('sessions/open')
-  @RequirePermission('cash_sessions.open')
-  @ApiOperation({ summary: 'Ouvrir une session caisse' })
-  openSession(@CurrentUser() user: AuthUser, @Body() dto: OpenCashSessionDto) {
-    return this.service.openSession(user, dto);
-  }
-
-  @Get('sessions/current')
-  @RequirePermission('cash_registers.read')
-  @ApiOperation({ summary: 'Session caisse ouverte courante' })
-  currentSession(@CurrentUser() user: AuthUser, @Query('siteId') siteId?: string) {
-    return this.service.currentSession(user, siteId);
-  }
-
-  @Post('sessions/:id/close')
-  @RequirePermission('cash_sessions.close')
-  @ApiOperation({ summary: 'Fermer une session caisse' })
-  closeSession(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: CloseCashSessionDto) {
-    return this.service.closeSession(user, id, dto);
+  @RequirePermission('cash.read')
+  @ApiOperation({ summary: 'Historique des sessions de caisse' })
+  sessions(@CurrentUser() user: AuthUser) {
+    return this.service.sessions(user);
   }
 
   @Get('movements')
-  @RequirePermission('cash_registers.read')
-  @ApiOperation({ summary: 'Liste des mouvements caisse' })
-  findMovements(@CurrentUser() user: AuthUser, @Query('sessionId') sessionId?: string) {
-    return this.service.findMovements(user, sessionId);
+  @RequirePermission('cash.movements.read')
+  @ApiOperation({ summary: 'Historique des mouvements de caisse' })
+  movements(@CurrentUser() user: AuthUser) {
+    return this.service.movements(user);
   }
 
-  @Post('expenses')
-  @RequirePermission('cash_expenses.create')
-  @ApiOperation({ summary: 'Creer une depense caisse' })
-  createExpense(@CurrentUser() user: AuthUser, @Body() dto: CreateCashExpenseDto) {
-    return this.service.createExpense(user, dto);
+  @Post('expense')
+  @RequirePermission('cash.expense.create')
+  @ApiOperation({ summary: 'Enregistrer une depense dans la caisse ouverte' })
+  expense(@CurrentUser() user: AuthUser, @Body() dto: CreateCashExpenseDto) {
+    return this.service.expense(user, dto);
   }
 }

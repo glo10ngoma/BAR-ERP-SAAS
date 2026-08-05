@@ -1,26 +1,22 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsNumber, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 
 export class CreateCashExpenseDto {
-  @ApiProperty()
-  @IsUUID()
-  cashSessionId: string;
-
-  @ApiProperty()
-  @IsString()
-  expenseCategory: string;
-
-  @ApiProperty()
-  @IsString()
-  description: string;
-
-  @ApiProperty()
+  @ApiProperty({ example: 2000 })
+  @Type(() => Number)
   @IsNumber()
   @Min(0.01)
   amount: number;
 
+  @ApiProperty({ example: 'Achat glacons' })
+  @IsString()
+  @MaxLength(500)
+  reason: string;
+
   @ApiPropertyOptional()
   @IsOptional()
-  @IsUUID()
-  currencyId?: string;
+  @IsString()
+  @MaxLength(100)
+  category?: string;
 }

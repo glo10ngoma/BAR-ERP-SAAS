@@ -1,17 +1,27 @@
-# Pharma ERP Frontend
+# BAR ERP SAAS Frontend
 
-Squelette React + TypeScript pour ERP Pharmaceutique SaaS V2.
+Frontend React + TypeScript + Vite du BAR ERP SAAS.
 
-## DÃ©marrage
+## Routes principales
+
+- `/login`
+- `/dashboard`
+- `/pos`
+- `/products`
+- `/articles` (alias compatibilité)
+- `/categories`
+- `/stock`
+- `/purchases`
+- `/sales`
+- `/cash`
+- `/expenses`
+- `/reports`
+- `/settings`
+- `/users`
+
+## Démarrage
 
 ```bash
 npm install
 npm run dev
 ```
-
-## Routes de dÃ©part
-
-- `/login`
-- `/dashboard`
-- `/articles`
-- `/pos`

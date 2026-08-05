@@ -1,23 +1,10 @@
-import { IsEnum, IsNumber, IsOptional, IsUUID, Min } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsOptional, IsString, MaxLength } from 'class-validator';
 
 export class CreateSaleDto {
-  @IsUUID()
-  siteId: string;
-
+  @ApiPropertyOptional()
   @IsOptional()
-  @IsUUID()
-  customerId?: string;
-
-  @IsOptional()
-  @IsUUID()
-  currencyId?: string;
-
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  exchangeRate?: number;
-
-  @IsOptional()
-  @IsEnum(['CASH', 'CUSTOMER_CREDIT', 'ORGANIZATION_CREDIT', 'INSURANCE'])
-  saleType?: 'CASH' | 'INSURANCE';
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
 }

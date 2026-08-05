@@ -1,34 +1,26 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsDateString, IsNumber, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsDateString, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
 export class CreatePurchaseDto {
-  @ApiPropertyOptional({ example: 'ACH-000001' })
-  @IsOptional()
-  @IsString()
-  @MaxLength(80)
-  purchaseNumber?: string;
-
-  @ApiProperty()
-  @IsUUID()
-  supplierId: string;
-
-  @ApiProperty()
-  @IsUUID()
-  siteId: string;
-
   @ApiPropertyOptional()
   @IsOptional()
   @IsUUID()
-  currencyId?: string;
+  supplierId?: string;
 
-  @ApiPropertyOptional({ default: 1 })
+  @ApiPropertyOptional({ example: 'FAC-001' })
   @IsOptional()
-  @IsNumber()
-  @Min(0)
-  exchangeRate?: number;
+  @IsString()
+  @MaxLength(80)
+  reference?: string;
 
-  @ApiPropertyOptional({ example: '2026-06-19' })
+  @ApiPropertyOptional({ example: '2026-07-01' })
   @IsOptional()
   @IsDateString()
   purchaseDate?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  notes?: string;
 }

@@ -1,18 +1,24 @@
 import { Injectable } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
-import { ReportFilterDto } from './dto/report-filter.dto';
 import { ReportsRepository } from './reports.repository';
 
 @Injectable()
 export class ReportsService {
   constructor(private readonly repository: ReportsRepository) {}
 
-  dashboard(user: AuthUser, filters: ReportFilterDto) { return this.repository.dashboard(user, filters); }
-  sales(user: AuthUser, filters: ReportFilterDto) { return this.repository.sales(user, filters); }
-  stock(user: AuthUser, filters: ReportFilterDto) { return this.repository.stock(user, filters); }
-  margins(user: AuthUser, filters: ReportFilterDto) { return this.repository.margins(user, filters); }
-  cash(user: AuthUser, filters: ReportFilterDto) { return this.repository.cash(user, filters); }
-  receivables(user: AuthUser, filters: ReportFilterDto) { return this.repository.receivables(user, filters); }
-  expiry(user: AuthUser, filters: ReportFilterDto) { return this.repository.expiry(user, filters); }
-  topProducts(user: AuthUser, filters: ReportFilterDto) { return this.repository.topProducts(user, filters); }
+  sales(user: AuthUser, from?: string, to?: string) {
+    return this.repository.sales(user, from, to);
+  }
+
+  cash(user: AuthUser, from?: string, to?: string) {
+    return this.repository.cash(user, from, to);
+  }
+
+  stockMovements(user: AuthUser, from?: string, to?: string) {
+    return this.repository.stockMovements(user, from, to);
+  }
+
+  margins(user: AuthUser, from?: string, to?: string) {
+    return this.repository.margins(user, from, to);
+  }
 }

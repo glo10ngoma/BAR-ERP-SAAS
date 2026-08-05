@@ -29,13 +29,13 @@ export function LoginPage() {
   return (
     <div className="login-shell">
       <form className="login-panel" onSubmit={handleSubmit}>
-        <h1>PharmaERP SaaS</h1>
-        <p className="muted">Connexion securisee a votre espace pharmacie</p>
+        <h1>BAR ERP SAAS</h1>
+        <p className="muted">Connexion securisee a votre espace de gestion bar</p>
         <label>
           Email
           <input
             className="input"
-            placeholder="exemple@pharmacie.cd"
+            placeholder="admin@bar.local"
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             type="email"

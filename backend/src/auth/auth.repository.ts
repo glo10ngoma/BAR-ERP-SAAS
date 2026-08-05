@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import { Injectable, Logger } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service';
 
@@ -19,22 +21,40 @@ export class AuthRepository {
 
   constructor(private readonly db: DatabaseService) {}
 
-  async findActiveUserByEmail(email: string): Promise<UserWithSecurity | null> {
-    let result;
+  private getAuthLogPath() {
+    return join(process.cwd(), 'logs', 'auth-login-error.log');
+  }
 
-    try {
-      result = await this.db.query<{
-      user_id: string;
-      tenant_id: string;
-      site_id: string | null;
-      role_name: string | null;
-      full_name: string;
-      email: string | null;
-      username: string;
-      password_hash: string;
-      permissions: string[] | null;
-    }>(
-      `
+  private writeAuthLog(entry: Record<string, unknown>) {
+    const logPath = this.getAuthLogPath();
+    const logDir = dirname(logPath);
+    if (!existsSync(logDir)) mkdirSync(logDir, { recursive: true });
+    writeFileSync(logPath, `${JSON.stringify(entry, null, 2)}\n`, 'utf8');
+  }
+
+  private logAuthError(step: string, error: any, sql?: string, params?: unknown[]) {
+    const entry = {
+      timestamp: new Date().toISOString(),
+      step,
+      sqlstate: error?.code ?? null,
+      message: error?.message ?? String(error),
+      detail: error?.detail ?? null,
+      table: error?.table ?? null,
+      column: error?.column ?? null,
+      constraint: error?.constraint ?? null,
+      sql: sql ?? null,
+      params: params?.map((value) => {
+        if (typeof value === 'string' && value.includes('@')) return '***';
+        return value ?? null;
+      }) ?? null,
+      stack: error instanceof Error ? error.stack : null,
+    };
+    this.logger.error(`AUTH_LOGIN_ERROR ${step}`, JSON.stringify(entry));
+    this.writeAuthLog(entry);
+  }
+
+  async findActiveUserByEmail(email: string): Promise<UserWithSecurity | null> {
+    const sql = `
       SELECT
         u.user_id,
         u.tenant_id,
@@ -57,11 +77,23 @@ export class AuthRepository {
         AND COALESCE(t.subscription_status, 'ACTIVE') <> 'SUSPENDED'
       GROUP BY u.user_id, u.tenant_id, u.site_id, r.role_name, u.full_name, u.email, u.username, u.password_hash
       LIMIT 1
-      `,
-      [email],
-      );
+    `;
+
+    let result;
+    try {
+      result = await this.db.query<{
+        user_id: string;
+        tenant_id: string;
+        site_id: string | null;
+        role_name: string | null;
+        full_name: string;
+        email: string | null;
+        username: string;
+        password_hash: string;
+        permissions: string[] | null;
+      }>(sql, [email]);
     } catch (error) {
-      this.logger.error('AUTH_LOGIN_QUERY_FAILED', error);
+      this.logAuthError('findActiveUserByEmail', error, sql, ['<email>']);
       throw error;
     }
 
@@ -82,17 +114,7 @@ export class AuthRepository {
   }
 
   async findActiveUserById(userId: string, tenantId: string): Promise<Omit<UserWithSecurity, 'passwordHash'> | null> {
-    const result = await this.db.query<{
-      user_id: string;
-      tenant_id: string;
-      site_id: string | null;
-      role_name: string | null;
-      full_name: string;
-      email: string | null;
-      username: string;
-      permissions: string[] | null;
-    }>(
-      `
+    const sql = `
       SELECT
         u.user_id,
         u.tenant_id,
@@ -114,9 +136,24 @@ export class AuthRepository {
         AND COALESCE(t.subscription_status, 'ACTIVE') <> 'SUSPENDED'
       GROUP BY u.user_id, u.tenant_id, u.site_id, r.role_name, u.full_name, u.email, u.username
       LIMIT 1
-      `,
-      [userId, tenantId],
-    );
+    `;
+
+    let result;
+    try {
+      result = await this.db.query<{
+        user_id: string;
+        tenant_id: string;
+        site_id: string | null;
+        role_name: string | null;
+        full_name: string;
+        email: string | null;
+        username: string;
+        permissions: string[] | null;
+      }>(sql, [userId, tenantId]);
+    } catch (error) {
+      this.logAuthError('findActiveUserById', error, sql, ['<userId>', '<tenantId>']);
+      throw error;
+    }
 
     const user = result.rows[0];
     if (!user) return null;
@@ -134,23 +171,35 @@ export class AuthRepository {
   }
 
   async findActiveUserSecurityById(userId: string, tenantId: string): Promise<{ userId: string; passwordHash: string } | null> {
-    const result = await this.db.query<{ user_id: string; password_hash: string }>(
-      `SELECT user_id, password_hash
-       FROM users
-       WHERE user_id=$1 AND tenant_id=$2 AND is_active=true
-       LIMIT 1`,
-      [userId, tenantId],
-    );
-    const user = result.rows[0];
-    return user ? { userId: user.user_id, passwordHash: user.password_hash } : null;
+    const sql = `
+      SELECT user_id, password_hash
+      FROM users
+      WHERE user_id=$1 AND tenant_id=$2 AND is_active=true
+      LIMIT 1
+    `;
+
+    try {
+      const result = await this.db.query<{ user_id: string; password_hash: string }>(sql, [userId, tenantId]);
+      const user = result.rows[0];
+      return user ? { userId: user.user_id, passwordHash: user.password_hash } : null;
+    } catch (error) {
+      this.logAuthError('findActiveUserSecurityById', error, sql, ['<userId>', '<tenantId>']);
+      throw error;
+    }
   }
 
   async updatePasswordHash(userId: string, tenantId: string, passwordHash: string) {
-    await this.db.query(
-      `UPDATE users
-       SET password_hash=$3
-       WHERE user_id=$1 AND tenant_id=$2 AND is_active=true`,
-      [userId, tenantId, passwordHash],
-    );
+    const sql = `
+      UPDATE users
+      SET password_hash=$3
+      WHERE user_id=$1 AND tenant_id=$2 AND is_active=true
+    `;
+
+    try {
+      await this.db.query(sql, [userId, tenantId, passwordHash]);
+    } catch (error) {
+      this.logAuthError('updatePasswordHash', error, sql, ['<userId>', '<tenantId>', '<passwordHash>']);
+      throw error;
+    }
   }
 }

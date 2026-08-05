@@ -1,16 +1,21 @@
 {
-  "name": "pharma-erp-backend",
+  "name": "bar-erp-saas-backend",
   "version": "0.1.0",
-  "description": "Backend NestJS ERP Pharmaceutique SaaS V2",
+  "description": "Backend NestJS BAR ERP SAAS",
   "scripts": {
     "start": "node dist/main.js",
     "start:prod": "node dist/main.js",
     "start:dev": "nest start --watch",
     "build": "nest build",
     "test": "jest",
-    "validate:mvp": "node scripts/validate-mvp.js",
-    "validate:v1": "node scripts/validate-v1.js",
-    "validate:rc1": "node scripts/validate-rc1.js",
+    "check:database": "node scripts/check-database.js",
+    "repair:bar-admin": "node scripts/repair-bar-admin.js",
+    "check:utf8": "node scripts/check-utf8.js",
+    "migrate:bar": "node scripts/apply-bar-migrations.js",
+    "validate:bar-supplier": "node scripts/validate-supplier-e2e.js",
+    "validate:bar-permissions": "node scripts/validate-bar-permissions.js",
+    "validate:bar-purchase": "node scripts/validate-purchase-flow.js",
+    "validate:bar-demo": "node scripts/validate-bar-demo.js",
     "lint": "eslint \"src/**/*.ts\""
   },
   "dependencies": {
